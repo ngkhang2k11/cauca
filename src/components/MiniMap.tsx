@@ -18,7 +18,9 @@ export function MiniMap({
   sampleTerrain,
 }: MiniMapProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 640 : true
+  );
   const [showList, setShowList] = useState(false);
   const [pinLabel, setPinLabel] = useState('');
 
@@ -178,7 +180,7 @@ export function MiniMap({
             ref={canvasRef}
             width={128}
             height={128}
-            className="pixel-canvas block rounded border border-[#3c2f23]"
+            className="pixel-canvas block h-24 w-24 rounded border border-[#3c2f23] sm:h-32 sm:w-32"
           />
 
           <div className="mt-1 flex items-center justify-between px-0.5 text-[9px] text-[#5c4f3d]">

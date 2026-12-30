@@ -289,6 +289,7 @@ export class FishingWorldEngine {
   private campfire: CampfireState | null = null;
   private activeTrade: P2PTradeState | null = null;
   private sessionBestKg = 0;
+  private lastSubmittedRealmIndex = -1;
 
   // Pools (Zero-GC)
   private ripples: Ripple[] = Array.from({ length: 36 }, () => ({
@@ -2999,13 +3000,15 @@ export class FishingWorldEngine {
       moving: false,
       catchName: `${record.species.name} (${formatWeightVi(record.weightKg)})`,
     });
-    if (record.isNewBest || record.weightKg > this.sessionBestKg) {
+    const curRealmIndex = this.rpg.cultivation.realmIndex;
+    if (record.weightKg > this.sessionBestKg || curRealmIndex > this.lastSubmittedRealmIndex) {
       this.sessionBestKg = Math.max(this.sessionBestKg, record.weightKg);
+      this.lastSubmittedRealmIndex = Math.max(this.lastSubmittedRealmIndex, curRealmIndex);
       this.callbacks.onCatchRecord?.(
         record,
         this.gen.seed,
         formatRealmLabel(this.rpg.cultivation),
-        this.rpg.cultivation.realmIndex
+        curRealmIndex
       );
     }
     this.emitHud(true);

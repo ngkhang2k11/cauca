@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { ArrowLeftRight, BookOpen, Building2, Crown, Flame, Gamepad2, Pause, Save, Sparkles, Trophy, Users, Volume2, VolumeX } from 'lucide-react';
+import { ArrowLeftRight, BookOpen, Building2, Crown, Flame, Gamepad2, LayoutGrid, Pause, Save, Sparkles, Trophy, Users, Volume2, VolumeX, X } from 'lucide-react';
 import { getTreasureMapById } from '../game/citySystems';
 import { formatBigNumber, formatWeightVi } from '../game/cultivation';
 import { BIOME_LABELS, HABITAT_LABELS, getRodTier } from '../game/fishCatalog';
@@ -76,6 +76,7 @@ export function GameHud({
   onCancelPeerClash,
 }: GameHudProps) {
   const [clashStake, setClashStake] = useState<0 | 5 | 15 | 30>(0);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const rod = getRodTier(hud.rodLevel);
   const activeMap = getTreasureMapById(hud.rpg.activeMapId);
   const activeMapCharges = activeMap ? hud.rpg.ownedMaps[activeMap.id] ?? 0 : 0;
@@ -103,27 +104,27 @@ export function GameHud({
     : '';
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-3.5 sm:p-5">
+    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:p-5">
       {/* Top Row: Two Compact Perimeter Corner Clusters */}
-      <div className="flex items-start justify-between gap-3">
-        {/* Top-left: Location / Seed / Progression */}
-        <div className="hud-plate rounded-md px-3.5 py-2.5">
-          <div className="flex flex-wrap items-center gap-x-2 text-xs font-bold text-[#21261e]">
-            <span>{hud.biomeLabel}</span>
+      <div className="flex items-start justify-between gap-2 sm:gap-3">
+        {/* Top-left: Location / Seed / Progression (compact on mobile!) */}
+        <div className="hud-plate max-w-[60vw] rounded-md px-2.5 py-1.5 sm:max-w-none sm:px-3.5 sm:py-2.5">
+          <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] font-bold text-[#21261e] sm:gap-x-2 sm:text-xs">
+            <span className="truncate">{hud.biomeLabel}</span>
             {hud.zoneLabel && hud.zoneLabel !== hud.biomeLabel && (
-              <>
+              <span className="hidden items-center gap-x-2 sm:inline-flex">
                 <span className="text-[#8a7d69]">·</span>
                 <span className="font-semibold text-[#47533f]">{hud.zoneLabel}</span>
-              </>
+              </span>
             )}
             {hud.underCanopy && (
-              <>
+              <span className="hidden items-center gap-x-2 sm:inline-flex">
                 <span className="text-[#8a7d69]">·</span>
                 <span className="font-semibold text-[#2d6a4f]">Dưới tán</span>
-              </>
+              </span>
             )}
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 font-mono text-[11px] text-[#52483b] tabular-nums">
+          <div className="mt-1 hidden flex-wrap items-center gap-x-2 font-mono text-[11px] text-[#52483b] tabular-nums sm:flex">
             <span>{hud.worldSeed}</span>
             <span aria-hidden="true">·</span>
             <span>
@@ -132,21 +133,22 @@ export function GameHud({
             <span aria-hidden="true">·</span>
             <span>{formatClock(hud.timeOfDay)}</span>
           </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 border-t border-[#d8cbb5] pt-1.5 font-mono text-xs font-semibold text-[#2e382c] tabular-nums">
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 border-t border-[#d8cbb5] pt-0.5 font-mono text-[10px] font-semibold text-[#2e382c] tabular-nums sm:mt-1.5 sm:gap-x-2 sm:pt-1.5 sm:text-xs">
             <span>{formatBigNumber(hud.coins)} xu</span>
             <span className="text-[#9e917c]" aria-hidden="true">·</span>
             <span>{hud.totalCaught} cá</span>
-            <span className="text-[#9e917c]" aria-hidden="true">·</span>
-            <span className="font-sans text-[11px] font-medium text-[#5c4f3d]">{rod.name}</span>
+            <span className="hidden text-[#9e917c] sm:inline" aria-hidden="true">·</span>
+            <span className="hidden font-sans text-[11px] font-medium text-[#5c4f3d] sm:inline">{rod.name}</span>
           </div>
           {/* Survival Bars: HP (Máu), Food (Thức ăn), Stamina (TL) */}
-          <div className="mt-1.5 grid grid-cols-3 gap-1.5 border-t border-[#d8cbb5] pt-1.5">
-            <div className="min-w-[66px]">
-              <div className="flex items-center justify-between font-mono text-[9px] font-bold text-[#8a2320] tabular-nums">
-                <span>Máu</span>
+          <div className="mt-1 grid grid-cols-3 gap-1 border-t border-[#d8cbb5] pt-1 sm:mt-1.5 sm:gap-1.5 sm:pt-1.5">
+            <div className="min-w-0 sm:min-w-[66px]">
+              <div className="flex items-center justify-between font-mono text-[8px] font-bold text-[#8a2320] tabular-nums sm:text-[9px]">
+                <span className="sm:hidden">HP</span>
+                <span className="hidden sm:inline">Máu</span>
                 <span>{Math.round(hud.rpg.hp)}</span>
               </div>
-              <div className="mt-0.5 h-2 w-full overflow-hidden rounded-sm border border-[#4a2624] bg-[#e2d4d2]">
+              <div className="mt-0.5 h-1.5 w-full overflow-hidden rounded-sm border border-[#4a2624] bg-[#e2d4d2] sm:h-2">
                 <div
                   className={`h-full transition-[width] duration-150 ${
                     hud.rpg.hp / Math.max(1, hud.rpg.maxHp) < 0.3 ? 'animate-pulse bg-[#dc2626]' : 'bg-[#c0392b]'
@@ -155,12 +157,13 @@ export function GameHud({
                 />
               </div>
             </div>
-            <div className="min-w-[66px]">
-              <div className="flex items-center justify-between font-mono text-[9px] font-bold text-[#8c5210] tabular-nums">
-                <span>Thức ăn</span>
+            <div className="min-w-0 sm:min-w-[66px]">
+              <div className="flex items-center justify-between font-mono text-[8px] font-bold text-[#8c5210] tabular-nums sm:text-[9px]">
+                <span className="sm:hidden">Ăn</span>
+                <span className="hidden sm:inline">Thức ăn</span>
                 <span>{Math.round(hud.rpg.food)}</span>
               </div>
-              <div className="mt-0.5 h-2 w-full overflow-hidden rounded-sm border border-[#4f391b] bg-[#e6dccb]">
+              <div className="mt-0.5 h-1.5 w-full overflow-hidden rounded-sm border border-[#4f391b] bg-[#e6dccb] sm:h-2">
                 <div
                   className={`h-full transition-[width] duration-150 ${
                     hud.rpg.food / Math.max(1, hud.rpg.maxFood) < 0.2 ? 'animate-pulse bg-[#ea580c]' : 'bg-[#d97706]'
@@ -169,12 +172,13 @@ export function GameHud({
                 />
               </div>
             </div>
-            <div className="min-w-[66px]">
-              <div className="flex items-center justify-between font-mono text-[9px] font-bold text-[#1f563e] tabular-nums">
-                <span>Thể lực</span>
+            <div className="min-w-0 sm:min-w-[66px]">
+              <div className="flex items-center justify-between font-mono text-[8px] font-bold text-[#1f563e] tabular-nums sm:text-[9px]">
+                <span className="sm:hidden">TL</span>
+                <span className="hidden sm:inline">Thể lực</span>
                 <span>{Math.round(hud.rpg.stamina)}</span>
               </div>
-              <div className="mt-0.5 h-2 w-full overflow-hidden rounded-sm border border-[#243d30] bg-[#d3e0d8]">
+              <div className="mt-0.5 h-1.5 w-full overflow-hidden rounded-sm border border-[#243d30] bg-[#d3e0d8] sm:h-2">
                 <div
                   className="h-full bg-[#2d6a4f] transition-[width] duration-150"
                   style={{ width: `${Math.min(100, Math.max(0, Math.round((hud.rpg.stamina / Math.max(1, hud.rpg.maxStamina)) * 100)))}%` }}
@@ -182,15 +186,15 @@ export function GameHud({
               </div>
             </div>
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 border-t border-[#e2d8c5] pt-1 font-mono text-[10px] font-semibold text-[#47533f] tabular-nums">
-            <span className="text-[#6b3d8f]">{hud.realmLabel}</span>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 border-t border-[#e2d8c5] pt-0.5 font-mono text-[9px] font-semibold text-[#47533f] tabular-nums sm:mt-1 sm:gap-x-2 sm:pt-1 sm:text-[10px]">
+            <span className="truncate text-[#6b3d8f]">{hud.realmLabel}</span>
             <span className="text-[#9e917c]" aria-hidden="true">·</span>
             <span>Lực {hud.playerPowerDisplay}</span>
             {hud.weather !== 'clear' && (
-              <>
+              <span className="hidden items-center gap-x-2 sm:inline-flex">
                 <span className="text-[#9e917c]" aria-hidden="true">·</span>
                 <span className="text-[#1e6478]">{hud.weatherLabel}</span>
-              </>
+              </span>
             )}
             {hud.secretRealmSec > 0 && (
               <>
@@ -199,23 +203,106 @@ export function GameHud({
               </>
             )}
             {activeMap && activeMapCharges > 0 && (
-              <>
+              <span className="hidden items-center gap-x-2 sm:inline-flex">
                 <span className="text-[#9e917c]" aria-hidden="true">·</span>
                 <span className="text-[#2d6a4f]">Bản đồ ({activeMapCharges})</span>
-              </>
+              </span>
             )}
             {hud.rpg.liveBait && hud.rpg.liveBait.charges > 0 && (
-              <>
+              <span className="hidden items-center gap-x-2 sm:inline-flex">
                 <span className="text-[#9e917c]" aria-hidden="true">·</span>
                 <span className="text-[#9e6514]">Mồi sống ({hud.rpg.liveBait.charges})</span>
-              </>
+              </span>
             )}
           </div>
         </div>
 
-        {/* Top-right: Compact Square Utility Controls */}
-        <div className="pointer-events-auto flex flex-col items-end gap-2">
-          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+        {/* Top-right: Collapsible 3-button strip on mobile, full row on desktop */}
+        <div className="pointer-events-auto relative flex flex-col items-end gap-1.5 sm:gap-2">
+          {/* Mobile compact top-right strip */}
+          <div className="flex items-center gap-1.5 sm:hidden">
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenP2P();
+              }}
+              aria-label="Phòng P2P"
+              className={`hud-btn flex h-9 w-9 items-center justify-center rounded ${
+                p2pStatus.mode === 'connected' ? 'border-[#2d6a4f] bg-[#e3f1e8]' : ''
+              }`}
+            >
+              <Users className="h-4 w-4 text-[#2d6a4f]" />
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setMobileMenuOpen((v) => !v);
+              }}
+              aria-label={mobileMenuOpen ? 'Đóng menu' : 'Mở menu tính năng'}
+              className={`hud-btn flex h-9 w-9 items-center justify-center rounded ${
+                mobileMenuOpen ? 'border-[#8a5420] bg-[#fde4c4]' : ''
+              }`}
+            >
+              {mobileMenuOpen ? <X className="h-4 w-4 text-[#21261e]" /> : <LayoutGrid className="h-4 w-4 text-[#21261e]" />}
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onTogglePause();
+              }}
+              aria-label="Tạm dừng"
+              className="hud-btn flex h-9 w-9 items-center justify-center rounded"
+            >
+              <Pause className="h-4 w-4 text-[#3d3429]" />
+            </button>
+          </div>
+
+          {/* Mobile expandable compact menu grid */}
+          {mobileMenuOpen && (
+            <div className="wood-panel grid w-52 grid-cols-3 gap-1.5 rounded-md p-2 sm:hidden">
+              {[
+                { label: 'BXH', icon: <Crown className="h-4 w-4 text-[#d97706]" />, onClick: onOpenLeaderboard },
+                { label: 'Bếp lửa', icon: <Flame className="h-4 w-4 text-[#ea580c]" />, onClick: onOpenCampfire },
+                { label: 'Động phủ', icon: <Sparkles className="h-4 w-4 text-[#6b3d8f]" />, onClick: onOpenSanctuary },
+                { label: 'Thành phố', icon: <Building2 className="h-4 w-4 text-[#7c4d21]" />, onClick: onOpenCity },
+                { label: 'Đấu trường', icon: <Trophy className="h-4 w-4 text-[#9e6514]" />, onClick: onOpenTournament },
+                { label: 'Lưu game', icon: <Save className="h-4 w-4 text-[#8a5420]" />, onClick: onOpenSaves },
+                { label: 'Sổ tay', icon: <BookOpen className="h-4 w-4 text-[#2d6a4f]" />, onClick: onOpenCodex },
+                {
+                  label: hud.muted ? 'Bật tiếng' : 'Tắt tiếng',
+                  icon: hud.muted ? <VolumeX className="h-4 w-4 text-[#7d3632]" /> : <Volume2 className="h-4 w-4 text-[#3d3429]" />,
+                  onClick: onToggleMute,
+                },
+                {
+                  label: showTouchControls ? 'Ẩn nút' : 'Hiện nút',
+                  icon: <Gamepad2 className="h-4 w-4 text-[#2d6a4f]" />,
+                  onClick: onToggleTouchControls,
+                },
+              ].map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    item.onClick();
+                  }}
+                  className="hud-btn flex flex-col items-center justify-center gap-0.5 rounded px-1 py-2 text-[9px] font-bold text-[#21261e]"
+                >
+                  {item.icon}
+                  <span className="leading-none">{item.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Desktop full utility button row */}
+          <div className="hidden items-center justify-end gap-2 sm:flex">
             <button
               type="button"
               tabIndex={-1}
@@ -429,18 +516,22 @@ export function GameHud({
       </div>
 
       {/* Bottom Area: Contextual Fishing Prompt / Reeling Gauge / Catch Toast */}
-      <div className="flex flex-col items-center gap-2.5">
+      <div className={`flex flex-col items-center gap-1.5 sm:gap-2.5 ${showTouchControls ? 'pb-24 sm:pb-0' : ''}`}>
         {hud.toastText && hud.fishingPhase !== 'caught' && (
-          <div className="hud-plate rounded px-4 py-2 text-xs font-semibold text-[#21261e]">
+          <div className="hud-plate max-w-[90vw] rounded px-3 py-1.5 text-center text-[11px] font-semibold text-[#21261e] sm:max-w-md sm:px-4 sm:py-2 sm:text-xs">
             {hud.toastText}
           </div>
         )}
 
         {hud.fishingPhase === 'reeling' && (
-          <div className="hud-plate w-full max-w-sm rounded-md p-3.5">
-            <div className="flex items-center justify-between text-xs font-bold">
+          <div className="hud-plate w-full max-w-sm rounded-md p-2.5 sm:p-3.5">
+            <div className="flex items-center justify-between text-[11px] font-bold sm:text-xs">
               <span className={hud.fishThrashing ? 'text-[#a33b2e]' : 'text-[#2d6a4f]'}>
-                {hud.fishThrashing ? 'Cá đang quẫy mạnh — thả tay!' : 'An toàn — giữ Space / Chuột kéo cá'}
+                {hud.fishThrashing
+                  ? 'Cá quẫy mạnh — thả tay!'
+                  : showTouchControls
+                  ? 'An toàn — giữ KÉO!'
+                  : 'An toàn — giữ Space / Chuột kéo cá'}
               </span>
               <span className="font-mono tabular-nums text-[#3f362b]">
                 {Math.round(hud.reelProgress * 100)}%
@@ -533,16 +624,16 @@ export function GameHud({
         )}
 
         {hud.fishingPhase === 'caught' && hud.lastCatch && (
-          <div className="pointer-events-auto wood-panel flex w-full max-w-sm items-center gap-4 rounded-lg p-4">
-            <div className="flex h-16 w-20 shrink-0 items-center justify-center rounded border-2 border-[#75624c] bg-[#dce8e1]">
-              <FishPixelIcon species={hud.lastCatch.species} size={58} />
+          <div className="pointer-events-auto wood-panel flex w-full max-w-sm items-center gap-2.5 rounded-lg p-2.5 sm:gap-4 sm:p-4">
+            <div className="flex h-14 w-16 shrink-0 items-center justify-center rounded border-2 border-[#75624c] bg-[#dce8e1] sm:h-16 sm:w-20">
+              <FishPixelIcon species={hud.lastCatch.species} size={52} />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="text-[11px] font-semibold text-[#6e5a3b]">
+              <div className="truncate text-[10px] font-semibold text-[#6e5a3b] sm:text-[11px]">
                 {hud.lastCatch.species.rarityLabel} · {BIOME_LABELS[hud.lastCatch.biome]}
                 {hud.lastCatch.isNewSpecies ? ' · Loài mới!' : hud.lastCatch.isNewBest ? ' · Kỷ lục mới!' : ''}
               </div>
-              <h3 className="truncate font-display text-xl font-bold text-[#21261e]">
+              <h3 className="truncate font-display text-lg font-bold text-[#21261e] sm:text-xl">
                 {hud.lastCatch.species.name}
               </h3>
               <div className="mt-0.5 font-mono text-xs text-[#43392e] tabular-nums">
@@ -595,8 +686,8 @@ export function GameHud({
 
         {/* Active P2P / AI Rod Tug-of-War Clash Bar */}
         {hud.fishingPhase === 'rod_clash' && hud.activeClash && (
-          <div className="pointer-events-auto wood-panel w-full max-w-md rounded-md border-[#d99b26] p-3.5">
-            <div className="flex items-center justify-between text-xs font-bold text-[#21261e]">
+          <div className="pointer-events-auto wood-panel w-full max-w-md rounded-md border-[#d99b26] p-2.5 sm:p-3.5">
+            <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-[#21261e] sm:text-xs">
               <span className="text-[#1f6a46]">Bạn ({hud.activeClash.localPullDisplay})</span>
               <span className="font-mono text-[11px] text-[#9e6514]">
                 {hud.activeClash.isAiOpponent ? 'ĐẤU CẦN AI' : 'ĐẤU CẦN P2P'}
@@ -774,21 +865,21 @@ export function GameHud({
         )}
 
         {hud.fishingPhase === 'idle' && hud.nearWater && (
-          <div className="hud-plate rounded px-4 py-1.5 text-xs font-medium text-[#21261e]">
+          <div className={`hud-plate rounded px-3.5 py-1.5 text-[11px] font-medium text-[#21261e] sm:px-4 sm:text-xs ${showTouchControls ? 'hidden sm:block' : ''}`}>
             {hud.habitatHint ? `${HABITAT_LABELS[hud.habitatHint]} · ` : ''}
             Giữ Space hoặc nhấn chuột vào mặt nước để quăng câu
           </div>
         )}
 
         {hud.fishingPhase === 'waiting' && (
-          <div className="hud-plate rounded px-4 py-1.5 text-xs font-medium text-[#21261e]">
+          <div className={`hud-plate rounded px-3.5 py-1.5 text-[11px] font-medium text-[#21261e] sm:px-4 sm:text-xs ${showTouchControls ? 'hidden sm:block' : ''}`}>
             Đang chờ cá cắn câu · Có thể di chuyển (WASD) · Space thu dây
           </div>
         )}
 
         {hud.fishingPhase === 'bite' && (
-          <div className="amber-btn rounded px-5 py-2 text-sm font-bold">
-            Cá cắn câu! Nhấn Space hoặc Chuột ngay!
+          <div className="amber-btn rounded px-4 py-1.5 text-xs font-bold sm:px-5 sm:py-2 sm:text-sm">
+            Cá cắn câu! {showTouchControls ? 'Nhấn GIẬT!' : 'Nhấn Space hoặc Chuột ngay!'}
           </div>
         )}
       </div>

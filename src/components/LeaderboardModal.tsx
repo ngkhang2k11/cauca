@@ -4,7 +4,11 @@ import { Crown, RefreshCw, Trophy, X } from 'lucide-react';
 import { BIOME_LABELS } from '../game/fishCatalog';
 import { formatWeightVi } from '../game/cultivation';
 import type { HudSnapshot, LeaderboardEntry } from '../game/types';
-import { fetchGlobalLeaderboard } from '../services/leaderboard';
+import {
+  LEADERBOARD_DEFAULT_LIMIT,
+  fetchGlobalLeaderboard,
+  getLeaderboardCacheSnapshot,
+} from '../services/leaderboard';
 
 interface LeaderboardModalProps {
   open: boolean;
@@ -13,6 +17,14 @@ interface LeaderboardModalProps {
   onClose: () => void;
   onSignIn: () => void;
   onDeviceSignIn: () => void;
+}
+
+function formatCacheAge(fetchedAtMs: number): string {
+  if (!fetchedAtMs) return '';
+  const sec = Math.max(0, Math.floor((Date.now() - fetchedAtMs) / 1000));
+  if (sec < 30) return 'Vừa cập nhật';
+  if (sec < 60) return `${sec}s trước`;
+  return `${Math.floor(sec / 60)} phút trước`;
 }
 
 export function LeaderboardModal({
@@ -25,16 +37,20 @@ export function LeaderboardModal({
 }: LeaderboardModalProps) {
   const [tab, setTab] = useState<'global' | 'cultivators'>('global');
   const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
+  const [fetchedAtMs, setFetchedAtMs] = useState(0);
+  const [cooldownSec, setCooldownSec] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadBoard = async () => {
+  const loadBoard = async (forceRefresh = false) => {
     if (!user) return;
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchGlobalLeaderboard(25);
-      setEntries(data);
+      const res = await fetchGlobalLeaderboard(LEADERBOARD_DEFAULT_LIMIT, forceRefresh);
+      setEntries(res.entries);
+      setFetchedAtMs(res.fetchedAtMs);
+      setCooldownSec(getLeaderboardCacheSnapshot().refreshCooldownSec);
     } catch {
       setError('Không tải được bảng xếp hạng Firebase lúc này.');
     } finally {
@@ -43,10 +59,27 @@ export function LeaderboardModal({
   };
 
   useEffect(() => {
-    if (open && user) {
-      void loadBoard();
+    if (!open || !user) return;
+    const snap = getLeaderboardCacheSnapshot();
+    if (snap.entries.length > 0) {
+      setEntries(snap.entries);
+      setFetchedAtMs(snap.fetchedAtMs);
+      setCooldownSec(snap.refreshCooldownSec);
+    }
+    if (!snap.cacheValid) {
+      void loadBoard(false);
     }
   }, [open, user]);
+
+  const isCoolingDown = cooldownSec > 0;
+
+  useEffect(() => {
+    if (!open || !isCoolingDown) return;
+    const id = window.setInterval(() => {
+      setCooldownSec(getLeaderboardCacheSnapshot().refreshCooldownSec);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [open, isCoolingDown]);
 
   if (!open) return null;
 
@@ -125,14 +158,18 @@ export function LeaderboardModal({
             ) : (
               <>
                 <div className="mb-2 flex items-center justify-between text-[11px] text-[#594f41]">
-                  <span>Top 25 cá nặng nhất</span>
+                  <span>
+                    Top {LEADERBOARD_DEFAULT_LIMIT} cá nặng nhất
+                    {fetchedAtMs > 0 ? ` · ${formatCacheAge(fetchedAtMs)}` : ''}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => void loadBoard()}
-                    className="hud-btn flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-bold"
+                    disabled={loading || cooldownSec > 0}
+                    onClick={() => void loadBoard(true)}
+                    className="hud-btn flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-bold disabled:opacity-55"
                   >
                     <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-                    Làm mới
+                    {cooldownSec > 0 ? `Làm mới (${cooldownSec}s)` : 'Làm mới'}
                   </button>
                 </div>
                 {error && (

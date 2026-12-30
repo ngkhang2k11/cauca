@@ -66,7 +66,7 @@ export function MobileControls({
       : 'QUĂNG';
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex items-end justify-between p-4 pb-5">
+    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex items-end justify-between px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2">
       {/* Left Virtual Analog Joystick */}
       <div
         ref={baseRef}
@@ -88,45 +88,45 @@ export function MobileControls({
           }
         }}
         onPointerCancel={resetStick}
-        className="pointer-events-auto relative flex h-28 w-28 touch-none items-center justify-center rounded-full border-2 border-[#f4eee1]/60 bg-[#1c2820]/55 shadow-lg backdrop-blur-[2px]"
+        className="pointer-events-auto relative flex h-24 w-24 touch-none items-center justify-center rounded-full border-2 border-[#f4eee1]/45 bg-[#1c2820]/35 shadow-lg backdrop-blur-[1px]"
         aria-label="Cần điều khiển di chuyển"
       >
         <div
-          className="h-12 w-12 rounded-full border-2 border-[#3c2f23] bg-[#f4eee1]/90 shadow-md"
+          className="h-10 w-10 rounded-full border-2 border-[#3c2f23]/80 bg-[#f4eee1]/80 shadow-md"
           style={{ transform: `translate(${knob.x}px, ${knob.y}px)` }}
         />
       </div>
 
       {/* Right Touch Action Cluster */}
-      <div className="pointer-events-auto flex flex-col items-end gap-2.5">
-        <div className="flex items-center gap-2">
+      <div className="pointer-events-auto flex flex-col items-end gap-1.5">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={onWave}
             aria-label="Vẫy tay"
-            className="flex h-11 w-11 items-center justify-center rounded-full border-2 border-[#3c2f23] bg-[#f4eee1]/90 text-[#21261e] shadow active:scale-95"
+            className="flex h-9 w-9 items-center justify-center rounded-full border-2 border-[#3c2f23]/80 bg-[#f4eee1]/80 text-[#21261e] shadow active:scale-95"
           >
-            <Hand className="h-4 w-4" />
+            <Hand className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
             onClick={onCampfire}
             aria-label="Bếp lửa nướng cá"
-            className="flex h-11 w-11 items-center justify-center rounded-full border-2 border-[#7b3a12] bg-[#fde4c4]/95 text-[#9a3412] shadow active:scale-95"
+            className="flex h-9 w-9 items-center justify-center rounded-full border-2 border-[#7b3a12]/80 bg-[#fde4c4]/85 text-[#9a3412] shadow active:scale-95"
           >
-            <Flame className="h-4 w-4" />
+            <Flame className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
             disabled={skillCooldown > 0}
             onClick={onCastSkill}
             aria-label="Xuất chiêu"
-            className="relative flex h-12 w-12 items-center justify-center rounded-full border-2 border-[#5c3d82] bg-[#e9d5ff]/95 text-[#4c1d95] shadow active:scale-95 disabled:opacity-55"
+            className="relative flex h-10 w-10 items-center justify-center rounded-full border-2 border-[#5c3d82]/85 bg-[#e9d5ff]/85 text-[#4c1d95] shadow active:scale-95 disabled:opacity-50"
           >
             {skillCooldown > 0 ? (
-              <span className="font-mono text-xs font-bold">{Math.ceil(skillCooldown)}</span>
+              <span className="font-mono text-[11px] font-bold">{Math.ceil(skillCooldown)}</span>
             ) : (
-              <Sparkles className="h-5 w-5" />
+              <Sparkles className="h-4 w-4" />
             )}
           </button>
         </div>
@@ -144,13 +144,13 @@ export function MobileControls({
             onActionUp();
           }}
           onPointerCancel={onActionUp}
-          className={`flex h-20 w-20 touch-none flex-col items-center justify-center rounded-full border-4 font-display text-xs font-extrabold shadow-xl active:scale-95 ${
+          className={`flex h-16 w-16 touch-none flex-col items-center justify-center rounded-full border-[3px] font-display text-[10px] font-extrabold shadow-xl active:scale-95 ${
             fishingPhase === 'bite' || fishingPhase === 'rod_clash'
-              ? 'border-[#8a4d0e] bg-[#f4c057] text-[#24180c]'
-              : 'border-[#1d4433] bg-[#2d6a4f] text-[#f4eee1]'
+              ? 'border-[#8a4d0e] bg-[#f4c057]/90 text-[#24180c]'
+              : 'border-[#1d4433] bg-[#2d6a4f]/88 text-[#f4eee1]'
           }`}
         >
-          <Zap className="mb-0.5 h-5 w-5" />
+          <Zap className="mb-0.5 h-4 w-4" />
           {actionLabel}
         </button>
       </div>

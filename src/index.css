@@ -17,6 +17,11 @@
     overflow: hidden;
     font-family: var(--font-sans);
     background-color: #18241d;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button {
+    touch-action: manipulation;
   }
 }
 

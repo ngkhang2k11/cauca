@@ -133,6 +133,13 @@ function FishingGameApp() {
   const userRef = useRef<User | null>(null);
   userRef.current = user;
 
+  const [p2pDisplayName, setP2pDisplayName] = useState<string>(() => {
+    try {
+      return localStorage.getItem('suoi_lang_p2p_name') ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [p2pStatus, setP2pStatus] = useState<P2PStatusInfo>({
     mode: 'offline',
     roomId: null,
@@ -181,7 +188,7 @@ function FishingGameApp() {
     });
     p2pRef.current = mgr;
     return () => {
-      void mgr.leaveRoom();
+      mgr.dispose();
       p2pRef.current = null;
     };
   }, []);
@@ -390,21 +397,35 @@ function FishingGameApp() {
     }
   };
 
+  const handleP2pNameChange = (name: string) => {
+    const clean = name.slice(0, 24);
+    setP2pDisplayName(clean);
+    engineRef.current?.setLocalPlayerName(clean.trim() || getAccountLabel(user));
+    try {
+      localStorage.setItem('suoi_lang_p2p_name', clean);
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
   const handleCreateRoom = async () => {
     const eng = engineRef.current;
     if (!eng || !p2pRef.current) return;
-    const name = getAccountLabel(user);
+    const name = p2pDisplayName.trim() || getAccountLabel(user);
+    eng.setLocalPlayerName(name);
     await p2pRef.current.createRoom(eng.getWorldSeed(), name);
   };
 
   const handleJoinRoom = async (code: string) => {
     if (!p2pRef.current) return;
-    const name = getAccountLabel(user);
+    const name = p2pDisplayName.trim() || getAccountLabel(user);
+    engineRef.current?.setLocalPlayerName(name);
     const roomSeed = await p2pRef.current.joinRoom(code, name);
     if (!roomSeed) return;
     setSeedInput(roomSeed);
     engineRef.current?.setSeed(roomSeed, true);
     engineRef.current?.startGame();
+    setActiveModal('none');
   };
 
   const handleLeaveRoom = async () => {
@@ -632,11 +653,10 @@ function FishingGameApp() {
           <P2PModal
             open
             onClose={() => setActiveModal('none')}
-            user={user}
+            playerName={p2pDisplayName || (user ? getAccountLabel(user) : '')}
+            onPlayerNameChange={handleP2pNameChange}
             status={p2pStatus}
             worldSeed={hud.worldSeed}
-            onSignIn={() => void handleSignIn()}
-            onDeviceSignIn={() => void handleDeviceSignIn()}
             onCreateRoom={handleCreateRoom}
             onJoinRoom={handleJoinRoom}
             onLeaveRoom={handleLeaveRoom}

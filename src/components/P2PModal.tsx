@@ -1,16 +1,14 @@
 import { useState } from 'react';
-import { Check, Copy, LogIn, Radio, Users, X } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { Check, Copy, Radio, X } from 'lucide-react';
 import type { P2PStatusInfo } from '../game/types';
 
 interface P2PModalProps {
   open: boolean;
   onClose: () => void;
-  user: User | null;
+  playerName: string;
+  onPlayerNameChange: (name: string) => void;
   status: P2PStatusInfo;
   worldSeed: string;
-  onSignIn: () => void;
-  onDeviceSignIn: () => void;
   onCreateRoom: () => Promise<void>;
   onJoinRoom: (code: string) => Promise<void>;
   onLeaveRoom: () => Promise<void>;
@@ -19,11 +17,10 @@ interface P2PModalProps {
 export function P2PModal({
   open,
   onClose,
-  user,
+  playerName,
+  onPlayerNameChange,
   status,
   worldSeed,
-  onSignIn,
-  onDeviceSignIn,
   onCreateRoom,
   onJoinRoom,
   onLeaveRoom,
@@ -80,19 +77,23 @@ export function P2PModal({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 p-4"
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 p-3 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Kết nối câu cá P2P"
+      onClick={onClose}
     >
-      <div className="wood-panel w-full max-w-lg rounded-lg p-5 sm:p-6">
-        <div className="flex items-start justify-between gap-4">
+      <div
+        className="wood-panel max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-lg p-4 sm:p-6"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="font-display text-2xl font-bold text-[#21261e]">
+            <h2 className="font-display text-xl font-bold text-[#21261e] sm:text-2xl">
               Câu cá cùng bạn bè (P2P)
             </h2>
             <p className="mt-1 text-xs text-[#594f41]">
-              Kết nối trực tiếp WebRTC giữa hai người chơi qua tín hiệu Firebase trong cùng seed thế giới.
+              Kết nối trực tiếp WebRTC bằng mã phòng — không cần đăng nhập hay Firebase.
             </p>
           </div>
           <button
@@ -105,32 +106,8 @@ export function P2PModal({
           </button>
         </div>
 
-        {!user ? (
-          <div className="wood-card mt-5 rounded-md p-4 text-center">
-            <Users className="mx-auto h-7 w-7 text-[#496350]" />
-            <p className="mt-2 text-sm text-[#3c3429]">
-              Xác thực nhanh bằng thiết bị (không cần email) hoặc Google để tạo phòng và câu cá P2P với bạn bè.
-            </p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={onDeviceSignIn}
-                className="primary-btn inline-flex items-center gap-2 rounded px-4 py-2.5 text-sm font-semibold"
-              >
-                <LogIn className="h-4 w-4" />
-                Vào bằng thiết bị
-              </button>
-              <button
-                type="button"
-                onClick={onSignIn}
-                className="hud-btn rounded px-4 py-2.5 text-sm font-semibold"
-              >
-                Google
-              </button>
-            </div>
-          </div>
-        ) : isInRoom ? (
-          <div className="wood-card mt-5 rounded-md p-4">
+        {isInRoom ? (
+          <div className="wood-card mt-4 rounded-md p-4">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-xs text-[#5f5546]">Mã phòng của bạn</div>
@@ -175,12 +152,27 @@ export function P2PModal({
             </button>
           </div>
         ) : (
-          <div className="mt-5 space-y-4">
-            <div className="wood-card rounded-md p-4">
+          <div className="mt-4 space-y-3 sm:space-y-4">
+            <div className="wood-card rounded-md p-3.5 sm:p-4">
+              <label htmlFor="p2p-player-name" className="block text-xs font-bold text-[#21261e]">
+                Tên hiển thị khi câu chung
+              </label>
+              <input
+                id="p2p-player-name"
+                type="text"
+                maxLength={24}
+                value={playerName}
+                onChange={(e) => onPlayerNameChange(e.target.value)}
+                placeholder="Người câu"
+                className="mt-1.5 w-full rounded border-2 border-[#6e5a46] bg-[#fcf9f2] px-3 py-2 text-sm text-[#21261e] outline-none focus:border-[#2d6a4f]"
+              />
+            </div>
+
+            <div className="wood-card rounded-md p-3.5 sm:p-4">
               <div className="flex items-center justify-between gap-3">
-                <div>
+                <div className="min-w-0">
                   <h3 className="text-sm font-bold text-[#21261e]">Tạo phòng từ thế giới hiện tại</h3>
-                  <p className="mt-0.5 font-mono text-xs text-[#594f41]">
+                  <p className="mt-0.5 truncate font-mono text-xs text-[#594f41]">
                     Seed sẽ chia sẻ: {worldSeed}
                   </p>
                 </div>
@@ -188,7 +180,7 @@ export function P2PModal({
                   type="button"
                   disabled={busy}
                   onClick={() => void handleCreate()}
-                  className="primary-btn inline-flex items-center gap-1.5 whitespace-nowrap rounded px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                  className="primary-btn inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-3.5 py-2 text-xs font-semibold disabled:opacity-50 sm:px-4"
                 >
                   <Radio className="h-3.5 w-3.5" />
                   Tạo phòng
@@ -196,7 +188,7 @@ export function P2PModal({
               </div>
             </div>
 
-            <div className="wood-card rounded-md p-4">
+            <div className="wood-card rounded-md p-3.5 sm:p-4">
               <label htmlFor="p2p-room-code" className="block text-sm font-bold text-[#21261e]">
                 Tham gia bằng mã phòng
               </label>
@@ -214,7 +206,7 @@ export function P2PModal({
                   type="button"
                   disabled={busy}
                   onClick={() => void handleJoin()}
-                  className="amber-btn whitespace-nowrap rounded px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                  className="amber-btn whitespace-nowrap rounded px-3.5 py-2 text-xs font-semibold disabled:opacity-50 sm:px-4"
                 >
                   Vào phòng
                 </button>
@@ -223,6 +215,12 @@ export function P2PModal({
                 Khi vào phòng, thế giới của bạn sẽ tự động đồng bộ đúng seed của chủ phòng.
               </p>
             </div>
+          </div>
+        )}
+
+        {status.mode === 'error' && status.message && !isInRoom && (
+          <div className="mt-3 max-h-28 overflow-y-auto break-words rounded border border-[#a94442] bg-[#f8e1e0] px-3 py-2 text-xs text-[#782624]">
+            {status.message}
           </div>
         )}
 

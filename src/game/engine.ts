@@ -1895,7 +1895,10 @@ export class FishingWorldEngine {
 
   public setP2PRole(role: 'host' | 'guest' | null): void {
     this.p2pRole = role;
-    if (!role) {
+    if (role) {
+      // Force immediate position/state broadcast so both anglers appear even while standing still
+      this.peerEmitTimer = 999;
+    } else {
       this.pendingClashInvite = null;
       if (this.activeClashState) {
         this.endRodClash('draw', 'Mất kết nối P2P', false);
@@ -2374,8 +2377,15 @@ export class FishingWorldEngine {
     const existing = this.remotePeers.get(peerId);
     const incomingSeq = packet.seq ?? 0;
 
-    // Ignore out-of-order unreliable state frames so rubber-banding never happens
-    if (packet.type === 'state' && existing && incomingSeq > 0 && incomingSeq <= existing.lastSeq) {
+    // Ignore out-of-order unreliable state frames within an active stream,
+    // while allowing seq resets after a peer reconnect (>2s gap).
+    if (
+      packet.type === 'state' &&
+      existing &&
+      incomingSeq > 0 &&
+      incomingSeq <= existing.lastSeq &&
+      now - existing.lastPacketAt < 2000
+    ) {
       return;
     }
 
@@ -2452,7 +2462,13 @@ export class FishingWorldEngine {
     } else if (packet.type === 'clash_accept') {
       if (!this.activeClashState && packet.clashId && typeof packet.knotX === 'number' && typeof packet.knotY === 'number') {
         const stakeStones = Math.max(0, Math.floor(packet.stakeStones ?? 0));
-        if (stakeStones > 0 && stakeStones <= this.rpg.spiritStones) this.rpg.spiritStones -= stakeStones;
+        if (stakeStones > this.rpg.spiritStones) {
+          this.emitP2PEvent('clash_decline');
+          this.showToast(`Không đủ ${stakeStones} linh thạch để nhận đấu cần.`);
+          this.emitHud(true);
+          return;
+        }
+        if (stakeStones > 0) this.rpg.spiritStones -= stakeStones;
         this.startRodClash(peerId, peerName, packet.clashId, packet.knotX, packet.knotY, false, stakeStones, false);
       }
     } else if (packet.type === 'clash_decline') {
@@ -2529,8 +2545,11 @@ export class FishingWorldEngine {
         this.showToast(`${peerName} muốn giao dịch vật phẩm P2P với bạn!`);
       } else {
         this.activeTrade.peerOffer = packet.tradeOffer ?? this.makeEmptyTradeOffer();
+        this.activeTrade.myLocked = false;
+        this.activeTrade.peerLocked = false;
         this.activeTrade.myConfirmed = false;
         this.activeTrade.peerConfirmed = false;
+        this.activeTrade.statusMessage = `${peerName} vừa sửa đề nghị — hai bên vui lòng khoá lại.`;
       }
       this.emitHud(true);
     } else if (packet.type === 'trade_lock') {
@@ -2597,7 +2616,12 @@ export class FishingWorldEngine {
     if (this.pendingClashInvite?.peerId === peerId) {
       this.pendingClashInvite = null;
     }
+    if (this.activeTrade?.peerId === peerId) {
+      this.activeTrade = null;
+      this.showToast('Bạn câu đã rời phòng, phiên giao dịch đã đóng.');
+    }
     this.remotePeers.delete(peerId);
+    this.emitHud(true);
   }
 
   // --- Helpers ---

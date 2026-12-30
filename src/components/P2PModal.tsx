@@ -227,7 +227,7 @@ export function P2PModal({
         )}
 
         {error && (
-          <div className="mt-3 rounded border border-[#a94442] bg-[#f8e1e0] px-3 py-2 text-xs text-[#782624]">
+          <div className="mt-3 max-h-28 overflow-y-auto break-words rounded border border-[#a94442] bg-[#f8e1e0] px-3 py-2 text-xs text-[#782624]">
             {error}
           </div>
         )}

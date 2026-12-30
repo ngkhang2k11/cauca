@@ -397,18 +397,21 @@ export class P2PSessionManager {
     const roomPath = `rooms/${roomId}`;
     try {
       await setDoc(doc(db, 'rooms', roomId), {
+        roomId,
         hostUid: uid,
         hostName: safeName,
         guestUid: '',
         guestName: '',
         worldSeed: safeSeed,
         status: 'waiting',
+        createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
+      this.roomId = null;
+      this.role = null;
+      this.emitStatus({ mode: 'offline', roomId: null, role: null, message: 'Không thể tạo phòng P2P.' });
       handleFirestoreError(error, OperationType.CREATE, roomPath);
-      this.emitStatus({ mode: 'error', message: 'Không thể tạo phòng P2P trên Firebase.' });
-      return null;
     }
 
     this.subscribeSignals();
@@ -509,7 +512,7 @@ export class P2PSessionManager {
         await updateDoc(roomRef, {
           guestUid: uid,
           guestName: playerName.trim().slice(0, 24) || 'Bạn câu',
-          status: 'active',
+          status: 'connected',
           updatedAt: serverTimestamp(),
         });
       }
@@ -520,9 +523,10 @@ export class P2PSessionManager {
       });
       return seed;
     } catch (error) {
+      this.roomId = null;
+      this.role = null;
+      this.emitStatus({ mode: 'offline', roomId: null, role: null, message: 'Không thể tham gia phòng P2P.' });
       handleFirestoreError(error, OperationType.UPDATE, roomPath);
-      this.emitStatus({ mode: 'error', message: 'Không thể tham gia phòng P2P.' });
-      return null;
     }
   }
 

@@ -6,6 +6,7 @@ interface P2PModalProps {
   open: boolean;
   onClose: () => void;
   playerName: string;
+  namePlaceholder?: string;
   onPlayerNameChange: (name: string) => void;
   status: P2PStatusInfo;
   worldSeed: string;
@@ -18,6 +19,7 @@ export function P2PModal({
   open,
   onClose,
   playerName,
+  namePlaceholder = 'Người câu',
   onPlayerNameChange,
   status,
   worldSeed,
@@ -163,7 +165,7 @@ export function P2PModal({
                 maxLength={24}
                 value={playerName}
                 onChange={(e) => onPlayerNameChange(e.target.value)}
-                placeholder="Người câu"
+                placeholder={namePlaceholder}
                 className="mt-1.5 w-full rounded border-2 border-[#6e5a46] bg-[#fcf9f2] px-3 py-2 text-sm text-[#21261e] outline-none focus:border-[#2d6a4f]"
               />
             </div>

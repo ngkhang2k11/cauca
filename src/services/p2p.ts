@@ -4,7 +4,7 @@ import type { Facing, FishingPhase, P2PStatusInfo, P2PTradeOffer, RemotePeerStat
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PEER_ID_PREFIX = 'suoilang-p2p-';
-const JOIN_TIMEOUT_MS = 15000;
+const JOIN_TIMEOUT_MS = 18000;
 const CREATE_MAX_RETRIES = 5;
 
 function makeRoomCode(): string {
@@ -75,7 +75,7 @@ export interface PeerSyncPacket {
 }
 
 interface InternalControlPacket {
-  __ctrl: 'welcome' | 'room_full' | 'goodbye' | 'ping' | 'pong';
+  __ctrl: 'hello' | 'welcome' | 'welcome_ack' | 'room_full' | 'goodbye' | 'ping' | 'pong';
   worldSeed?: string;
   name?: string;
   ts?: number;
@@ -118,10 +118,6 @@ function buildPeerOptions(): PeerJSOption {
   return options;
 }
 
-function isReliablePacket(type: PeerPacketType): boolean {
-  return type !== 'state';
-}
-
 function isControlPacket(data: unknown): data is InternalControlPacket {
   return typeof data === 'object' && data !== null && '__ctrl' in data;
 }
@@ -129,8 +125,7 @@ function isControlPacket(data: unknown): data is InternalControlPacket {
 export class P2PSessionManager {
   private callbacks: P2PCallbacks;
   private peer: Peer | null = null;
-  private connEvents: DataConnection | null = null;
-  private connState: DataConnection | null = null;
+  private conn: DataConnection | null = null;
   private roomId: string | null = null;
   private role: 'host' | 'guest' | null = null;
   private remotePeerId: string | null = null;
@@ -138,7 +133,7 @@ export class P2PSessionManager {
   private localName = 'Người câu';
   private worldSeed = 'SUOI-7K4M';
   private seqCounter = 0;
-  private welcomeSentForPeer: string | null = null;
+  private hostConnectedNotified = false;
   private joinTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private lastPongAt = 0;
@@ -170,10 +165,6 @@ export class P2PSessionManager {
     return this.role;
   }
 
-  private isConnected(): boolean {
-    return Boolean(this.connEvents?.open || this.connState?.open);
-  }
-
   private emitStatus(status: Partial<P2PStatusInfo> & { mode: P2PStatusInfo['mode']; message: string }): void {
     this.callbacks.onStatus({
       roomId: this.roomId,
@@ -184,10 +175,9 @@ export class P2PSessionManager {
   }
 
   private sendControl(pkt: InternalControlPacket): void {
-    const conn = this.connEvents?.open ? this.connEvents : this.connState?.open ? this.connState : null;
-    if (!conn) return;
+    if (!this.conn || !this.conn.open) return;
     try {
-      conn.send(pkt);
+      this.conn.send(pkt);
     } catch {
       // ignore transient error
     }
@@ -197,10 +187,9 @@ export class P2PSessionManager {
     this.stopHeartbeat();
     this.lastPongAt = Date.now();
     this.heartbeatTimer = setInterval(() => {
-      if (!this.connEvents?.open && !this.connState?.open) return;
+      if (!this.conn?.open) return;
       this.sendControl({ __ctrl: 'ping', ts: Date.now() });
-      // Consider peer timed out if no pong/message received for >15s
-      if (Date.now() - this.lastPongAt > 15000 && this.remotePeerId) {
+      if (Date.now() - this.lastPongAt > 18000 && this.remotePeerId) {
         this.handleRemoteDisconnected('Mất tín hiệu P2P (quá thời gian phản hồi).');
       }
     }, 5000);
@@ -216,10 +205,10 @@ export class P2PSessionManager {
   private handleRemoteDisconnected(reason: string): void {
     const oldRemote = this.remotePeerId;
     this.stopHeartbeat();
-    this.closeDataConnections();
+    this.closeDataConnection();
     this.remotePeerId = null;
     this.peerName = null;
-    this.welcomeSentForPeer = null;
+    this.hostConnectedNotified = false;
     if (oldRemote) {
       this.callbacks.onPeerLeft(oldRemote);
     }
@@ -238,34 +227,39 @@ export class P2PSessionManager {
     }
   }
 
+  private notifyHostConnected(peerId: string, name?: string): void {
+    if (name) {
+      this.peerName = String(name).slice(0, 24);
+    }
+    this.remotePeerId = peerId;
+    if (!this.hostConnectedNotified) {
+      this.hostConnectedNotified = true;
+      this.seqCounter = 0;
+    }
+    this.startHeartbeat();
+    this.sendControl({
+      __ctrl: 'welcome',
+      worldSeed: this.worldSeed,
+      name: this.localName,
+    });
+    this.emitStatus({
+      mode: 'connected',
+      peerName: this.peerName ?? 'Bạn câu',
+      message: `Đang câu chung P2P trực tiếp cùng ${this.peerName ?? 'bạn câu'}.`,
+    });
+  }
+
   private bindConnection(
     conn: DataConnection,
     onWelcome?: (seed: string, hostName: string) => void,
     onRoomFull?: () => void
   ): void {
-    const isEvents = conn.label === 'fishing-events';
-    if (isEvents) {
-      if (this.connEvents && this.connEvents !== conn) {
-        try {
-          this.connEvents.close();
-        } catch {
-          // noop
-        }
-      }
-      this.connEvents = conn;
-    } else {
-      if (this.connState && this.connState !== conn) {
-        try {
-          this.connState.close();
-        } catch {
-          // noop
-        }
-      }
-      this.connState = conn;
+    if (this.conn && this.conn !== conn) {
+      this.closeDataConnection();
     }
+    this.conn = conn;
 
     conn.on('open', () => {
-      const otherOpen = isEvents ? Boolean(this.connState?.open) : Boolean(this.connEvents?.open);
       this.lastPongAt = Date.now();
       this.remotePeerId = conn.peer;
       const meta = (conn.metadata ?? {}) as { name?: string };
@@ -273,23 +267,12 @@ export class P2PSessionManager {
         this.peerName = String(meta.name).slice(0, 24);
       }
 
-      if (this.role === 'host' && this.welcomeSentForPeer !== conn.peer && isEvents) {
-        this.welcomeSentForPeer = conn.peer;
+      if (this.role === 'host') {
+        this.notifyHostConnected(conn.peer, meta.name);
+      } else {
         this.seqCounter = 0;
-        this.sendControl({
-          __ctrl: 'welcome',
-          worldSeed: this.worldSeed,
-          name: this.localName,
-        });
-      }
-
-      this.startHeartbeat();
-      if (!otherOpen || isEvents) {
-        this.emitStatus({
-          mode: 'connected',
-          peerName: this.peerName ?? 'Bạn câu',
-          message: `Đang câu chung P2P trực tiếp cùng ${this.peerName ?? 'bạn câu'}.`,
-        });
+        this.sendControl({ __ctrl: 'hello', name: this.localName });
+        this.startHeartbeat();
       }
     });
 
@@ -300,12 +283,23 @@ export class P2PSessionManager {
           this.sendControl({ __ctrl: 'pong', ts: raw.ts });
         } else if (raw.__ctrl === 'pong') {
           // already updated lastPongAt
+        } else if (raw.__ctrl === 'hello' && this.role === 'host') {
+          // Bilateral guarantee: if host open raced, hello forces connected + welcome
+          this.notifyHostConnected(conn.peer, raw.name);
+        } else if (raw.__ctrl === 'welcome_ack' && this.role === 'host') {
+          if (raw.name) this.peerName = String(raw.name).slice(0, 24);
+          this.emitStatus({
+            mode: 'connected',
+            peerName: this.peerName ?? 'Bạn câu',
+            message: `Đang câu chung P2P trực tiếp cùng ${this.peerName ?? 'bạn câu'}.`,
+          });
         } else if (raw.__ctrl === 'welcome' && this.role === 'guest') {
           const seed = sanitizeSeed(raw.worldSeed ?? '');
           const hostName = String(raw.name ?? 'Chủ phòng').slice(0, 24);
           this.peerName = hostName;
           this.worldSeed = seed;
           this.seqCounter = 0;
+          this.sendControl({ __ctrl: 'welcome_ack', name: this.localName });
           this.callbacks.onWorldSeedSync(seed);
           this.emitStatus({
             mode: 'connected',
@@ -332,15 +326,13 @@ export class P2PSessionManager {
     });
 
     conn.on('close', () => {
-      if (conn === this.connEvents) this.connEvents = null;
-      if (conn === this.connState) this.connState = null;
-      if (!this.connEvents?.open && !this.connState?.open && this.remotePeerId === conn.peer) {
+      if (conn === this.conn) {
         this.handleRemoteDisconnected('Kết nối P2P đã đóng.');
       }
     });
 
     conn.on('error', () => {
-      if (!this.connEvents?.open && !this.connState?.open && this.remotePeerId === conn.peer) {
+      if (conn === this.conn && !conn.open) {
         this.handleRemoteDisconnected('Kết nối P2P bị gián đoạn.');
       }
     });
@@ -354,6 +346,7 @@ export class P2PSessionManager {
     this.localName = safeName;
     this.role = 'host';
     this.seqCounter = 0;
+    this.hostConnectedNotified = false;
 
     this.emitStatus({ mode: 'creating', message: 'Đang mở phòng P2P (không cần Firebase)...' });
 
@@ -378,8 +371,7 @@ export class P2PSessionManager {
           });
 
           peer.on('connection', (incoming) => {
-            // Allow both channels ('fishing-events' & 'fishing-sync') from the same guest
-            if (this.remotePeerId && this.remotePeerId !== incoming.peer && (this.connEvents?.open || this.connState?.open)) {
+            if (this.conn?.open && this.remotePeerId && this.remotePeerId !== incoming.peer) {
               incoming.on('open', () => {
                 try {
                   incoming.send({ __ctrl: 'room_full' } satisfies InternalControlPacket);
@@ -396,24 +388,21 @@ export class P2PSessionManager {
               });
               return;
             }
-            const alreadyOpenWithPeer = this.remotePeerId === incoming.peer && this.isConnected();
             this.remotePeerId = incoming.peer;
             const meta = (incoming.metadata ?? {}) as { name?: string };
             if (meta.name) {
               this.peerName = String(meta.name).slice(0, 24);
             }
-            // Never overwrite an already-connected session back to 'connecting' when the second channel arrives
-            if (!alreadyOpenWithPeer) {
-              this.emitStatus({
-                mode: 'connecting',
-                peerName: this.peerName ?? 'Bạn câu',
-                message: `${this.peerName ?? 'Bạn câu'} đang nối thẳng vào phòng ${roomId}...`,
-              });
-            }
+            this.emitStatus({
+              mode: 'connecting',
+              peerName: this.peerName ?? 'Bạn câu',
+              message: `${this.peerName ?? 'Bạn câu'} đang nối thẳng vào phòng ${roomId}...`,
+            });
             this.bindConnection(incoming);
           });
 
           peer.on('disconnected', () => {
+            // Only reconnect signaling socket; never kill an active direct P2P DataChannel
             if (!peer.destroyed) {
               try {
                 peer.reconnect();
@@ -423,34 +412,26 @@ export class P2PSessionManager {
             }
           });
 
-          peer.on('error', (err) => {
-            if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-              this.emitStatus({
-                mode: this.connEvents?.open ? 'connected' : 'error',
-                message: 'Tín hiệu kết nối P2P chập chờn. Thử kiểm tra mạng hoặc tạo phòng lại.',
-              });
-            }
-          });
-
           finish(true);
         });
 
+        // Single unified error listener: retries on unavailable-id, never destroys a live peer after startup!
         peer.on('error', (err) => {
-          if (err.type === 'unavailable-id') {
+          if (!settled) {
+            if (err.type === 'unavailable-id') {
+              try {
+                peer.destroy();
+              } catch {
+                // noop
+              }
+              finish(false);
+              return;
+            }
             try {
               peer.destroy();
             } catch {
               // noop
             }
-            finish(false);
-            return;
-          }
-          try {
-            peer.destroy();
-          } catch {
-            // noop
-          }
-          if (!settled) {
             this.roomId = null;
             this.role = null;
             this.emitStatus({
@@ -459,8 +440,18 @@ export class P2PSessionManager {
               role: null,
               message: 'Không kết nối được máy chủ bắt tay P2P công cộng. Thử lại sau vài giây.',
             });
+            finish(false);
+            return;
           }
-          finish(false);
+
+          // After startup: ignore signaling blips if DataChannel is already live
+          if (this.conn?.open) return;
+          if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+            this.emitStatus({
+              mode: 'waiting',
+              message: 'Tín hiệu phòng P2P hơi chập chờn, đang tự giữ kết nối...',
+            });
+          }
         });
       });
 
@@ -529,21 +520,16 @@ export class P2PSessionManager {
 
       peer.on('open', () => {
         const targetId = makePeerId(roomId);
-        const eventsConn = peer.connect(targetId, {
-          label: 'fishing-events',
+        // Single reliable WebRTC DataConnection avoids dual-offer races and host getting stuck
+        const conn = peer.connect(targetId, {
+          label: 'fishing-p2p',
           reliable: true,
-          serialization: 'json',
-          metadata: { name: safeName, role: 'guest' },
-        });
-        const stateConn = peer.connect(targetId, {
-          label: 'fishing-sync',
-          reliable: false,
           serialization: 'json',
           metadata: { name: safeName, role: 'guest' },
         });
 
         this.bindConnection(
-          eventsConn,
+          conn,
           (seed) => done(seed),
           () => {
             this.destroyPeer();
@@ -558,7 +544,6 @@ export class P2PSessionManager {
             done(null);
           }
         );
-        this.bindConnection(stateConn);
 
         this.emitStatus({
           mode: 'connecting',
@@ -589,27 +574,19 @@ export class P2PSessionManager {
   }
 
   public sendPacket(packet: PeerSyncPacket): void {
+    const conn = this.conn;
+    if (!conn || !conn.open) return;
+    const isState = packet.type === 'state';
+    // Drop queued motion packets so latency never piles up over the reliable channel
+    if (isState && conn.dataChannel && conn.dataChannel.bufferedAmount > 8192) {
+      return;
+    }
     const seq = ++this.seqCounter;
     const payload: PeerSyncPacket = { ...packet, seq, ts: Date.now() };
-    const wantReliable = isReliablePacket(packet.type);
-    const primary = wantReliable ? this.connEvents : this.connState;
-    const fallback = wantReliable ? this.connState : this.connEvents;
-
-    if (primary && primary.open) {
-      try {
-        if (!wantReliable && primary.dataChannel && primary.dataChannel.bufferedAmount > 8192) {
-          return;
-        }
-        primary.send(payload);
-      } catch {
-        // ignore transient send error
-      }
-    } else if (fallback && fallback.open) {
-      try {
-        fallback.send(payload);
-      } catch {
-        // ignore transient send error
-      }
+    try {
+      conn.send(payload);
+    } catch {
+      // ignore transient send error
     }
   }
 
@@ -628,7 +605,7 @@ export class P2PSessionManager {
     this.role = null;
     this.remotePeerId = null;
     this.peerName = null;
-    this.welcomeSentForPeer = null;
+    this.hostConnectedNotified = false;
 
     if (oldRemote) {
       this.callbacks.onPeerLeft(oldRemote);
@@ -643,22 +620,19 @@ export class P2PSessionManager {
     });
   }
 
-  private closeDataConnections(): void {
-    for (const conn of [this.connEvents, this.connState]) {
-      if (!conn) continue;
-      conn.removeAllListeners();
-      try {
-        conn.close();
-      } catch {
-        // noop
-      }
+  private closeDataConnection(): void {
+    if (!this.conn) return;
+    this.conn.removeAllListeners();
+    try {
+      this.conn.close();
+    } catch {
+      // noop
     }
-    this.connEvents = null;
-    this.connState = null;
+    this.conn = null;
   }
 
   private destroyPeer(): void {
-    this.closeDataConnections();
+    this.closeDataConnection();
     if (this.peer) {
       this.peer.removeAllListeners();
       try {

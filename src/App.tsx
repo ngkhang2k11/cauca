@@ -250,7 +250,14 @@ function FishingGameApp() {
     return subscribeAuth((nextUser) => {
       setUser(nextUser);
       if (nextUser) {
-        engineRef.current?.setLocalPlayerName(getAccountLabel(nextUser));
+        const customName = (() => {
+          try {
+            return localStorage.getItem('suoi_lang_p2p_name')?.trim() || '';
+          } catch {
+            return '';
+          }
+        })();
+        engineRef.current?.setLocalPlayerName(customName || getAccountLabel(nextUser));
         void loadCloudSlots(nextUser.uid)
           .then((cloud) => setSlots(cloud))
           .catch(() => setSlots(loadLocalSlots()));
@@ -660,7 +667,8 @@ function FishingGameApp() {
           <P2PModal
             open
             onClose={() => setActiveModal('none')}
-            playerName={p2pDisplayName || (user ? getAccountLabel(user) : '')}
+            playerName={p2pDisplayName}
+            namePlaceholder={user ? getAccountLabel(user) : 'Người câu'}
             onPlayerNameChange={handleP2pNameChange}
             status={p2pStatus}
             worldSeed={hud.worldSeed}

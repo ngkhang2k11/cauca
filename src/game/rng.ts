@@ -6,8 +6,7 @@ export function sanitizeSeed(raw: string): string {
   const cleaned = raw
     .toUpperCase()
     .trim()
-    .replace(/[^A-Z0-9\-_]/g, '')
-    .slice(0, 20);
+    .replace(/[^A-Z0-9\-_]/g, '');
   return cleaned.length > 0 ? cleaned : 'SUOI-7K4M';
 }
 

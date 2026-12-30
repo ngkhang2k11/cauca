@@ -3,9 +3,7 @@ import {
   Anchor,
   Check,
   Compass,
-  Flame,
   Map as MapIcon,
-  Radiation,
   ScrollText,
   ShoppingBag,
   Sparkles,
@@ -23,13 +21,10 @@ import {
 import {
   CULTIVATION_PATHS,
   REALM_DEFINITIONS,
-  canBreakthrough,
   formatBigNumber,
   formatRealmLabel,
+  formatWeightVi,
   getCultivationPath,
-  getRadiationCoinMult,
-  getRadiationLakePower,
-  getRadiationXpMult,
   getRealm,
   getXpRequiredForStage,
 } from '../game/cultivation';
@@ -42,8 +37,7 @@ export type CityTab =
   | 'market'
   | 'maps'
   | 'quests'
-  | 'cultivation'
-  | 'radiation';
+  | 'cultivation';
 
 interface CityModalProps {
   open: boolean;
@@ -58,12 +52,9 @@ interface CityModalProps {
   onActivateMap: (mapId: string) => void;
   onClaimQuest: (questId: string) => void;
   onSelectPath: (pathId: CultivationPathId) => void;
-  onMeditate: () => void;
-  onBreakthrough: () => void;
   onTravelCity: () => void;
   onTravelSurface: () => void;
   onTravelOcean: () => void;
-  onTravelRadiation: (level: number) => void;
 }
 
 const TABS: { id: CityTab; label: string; icon: typeof ShoppingBag }[] = [
@@ -73,7 +64,6 @@ const TABS: { id: CityTab; label: string; icon: typeof ShoppingBag }[] = [
   { id: 'maps', label: 'Bản Đồ', icon: MapIcon },
   { id: 'quests', label: 'Nhiệm Vụ', icon: ScrollText },
   { id: 'cultivation', label: 'Công Pháp', icon: Sparkles },
-  { id: 'radiation', label: 'Phóng Xạ', icon: Radiation },
 ];
 
 export function CityModal({
@@ -89,22 +79,17 @@ export function CityModal({
   onActivateMap,
   onClaimQuest,
   onSelectPath,
-  onMeditate,
-  onBreakthrough,
   onTravelCity,
   onTravelSurface,
   onTravelOcean,
-  onTravelRadiation,
 }: CityModalProps) {
   const [tab, setTab] = useState<CityTab>(initialTab);
-  const [selectedRadLevel, setSelectedRadLevel] = useState<number>(hud.rpg.radiationLevel || 1);
 
   useEffect(() => {
     if (open) {
       setTab(initialTab);
-      setSelectedRadLevel(hud.rpg.radiationLevel || 1);
     }
-  }, [open, initialTab, hud.rpg.radiationLevel]);
+  }, [open, initialTab]);
 
   if (!open) return null;
 
@@ -118,24 +103,6 @@ export function CityModal({
   const currentRealm = getRealm(rpg.cultivation.realmIndex);
   const xpReq = getXpRequiredForStage(rpg.cultivation);
   const xpPct = Math.min(100, Math.round((rpg.cultivation.xp / Math.max(1, xpReq)) * 100));
-  const readyBreakthrough = canBreakthrough(rpg.cultivation);
-
-  const selectedRadPower = getRadiationLakePower(selectedRadLevel);
-  const radUnlocked = selectedRadLevel <= rpg.maxUnlockedRadLevel;
-  const playerNumericPower = Math.max(
-    1,
-    (() => {
-      const rod = ROD_TIERS.find((r) => r.level === hud.rodLevel) ?? ROD_TIERS[0];
-      const subMult = Math.pow(1.36, rpg.cultivation.subStage - 1);
-      const pathMult = currentPath ? currentPath.powerBonus : 1;
-      let buffMult = 1;
-      for (const b of rpg.activeBuffs) {
-        if (b.kind === 'power' && b.remainingCatches > 0) buffMult += b.value;
-      }
-      return rod.power * currentRealm.powerMult * subMult * pathMult * buffMult;
-    })()
-  );
-  const powerRatio = playerNumericPower / selectedRadPower;
 
   return (
     <div
@@ -216,7 +183,7 @@ export function CityModal({
             const active = tab === id;
             const showDot =
               (id === 'quests' && claimableQuests > 0) ||
-              (id === 'cultivation' && (readyBreakthrough || !rpg.cultivation.pathId));
+              (id === 'cultivation' && !rpg.cultivation.pathId);
             return (
               <button
                 key={id}
@@ -372,23 +339,53 @@ export function CityModal({
 
           {tab === 'inn' && (
             <div className="space-y-3">
-              <div className="wood-card flex flex-wrap items-center justify-between gap-3 rounded-md p-3.5">
-                <div className="min-w-[180px] flex-1">
-                  <div className="flex justify-between text-xs font-bold text-[#21261e]">
-                    <span>Thể lực hiện tại</span>
-                    <span className="font-mono tabular-nums">
-                      {Math.round(rpg.stamina)}/{rpg.maxStamina}
-                    </span>
+              <div className="wood-card space-y-2.5 rounded-md p-3.5">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <div className="flex justify-between text-xs font-bold text-[#8a2320]">
+                      <span>Máu cần thủ</span>
+                      <span className="font-mono tabular-nums">
+                        {Math.round(rpg.hp)}/{rpg.maxHp}
+                      </span>
+                    </div>
+                    <div className="mt-1 h-2.5 w-full overflow-hidden rounded border border-[#4a2624] bg-[#e2d4d2]">
+                      <div
+                        className="h-full bg-[#c0392b] transition-[width]"
+                        style={{ width: `${Math.min(100, Math.max(0, Math.round((rpg.hp / Math.max(1, rpg.maxHp)) * 100)))}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="mt-1.5 h-3 w-full overflow-hidden rounded border border-[#3c2f23] bg-[#d8cebb]">
-                    <div
-                      className="h-full bg-[#2d6a4f] transition-[width]"
-                      style={{ width: `${Math.min(100, Math.round((rpg.stamina / rpg.maxStamina) * 100))}%` }}
-                    />
+                  <div>
+                    <div className="flex justify-between text-xs font-bold text-[#8c5210]">
+                      <span>Thức ăn</span>
+                      <span className="font-mono tabular-nums">
+                        {Math.round(rpg.food)}/{rpg.maxFood}
+                      </span>
+                    </div>
+                    <div className="mt-1 h-2.5 w-full overflow-hidden rounded border border-[#4f391b] bg-[#e6dccb]">
+                      <div
+                        className="h-full bg-[#d97706] transition-[width]"
+                        style={{ width: `${Math.min(100, Math.max(0, Math.round((rpg.food / Math.max(1, rpg.maxFood)) * 100)))}%` }}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-xs font-bold text-[#1f563e]">
+                      <span>Thể lực</span>
+                      <span className="font-mono tabular-nums">
+                        {Math.round(rpg.stamina)}/{rpg.maxStamina}
+                      </span>
+                    </div>
+                    <div className="mt-1 h-2.5 w-full overflow-hidden rounded border border-[#243d30] bg-[#d3e0d8]">
+                      <div
+                        className="h-full bg-[#2d6a4f] transition-[width]"
+                        style={{ width: `${Math.min(100, Math.max(0, Math.round((rpg.stamina / Math.max(1, rpg.maxStamina)) * 100)))}%` }}
+                      />
+                    </div>
                   </div>
                 </div>
                 {rpg.activeBuffs.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex flex-wrap gap-1.5 border-t border-[#d8cbb5] pt-2">
                     {rpg.activeBuffs.map((buff, idx) => (
                       <span
                         key={`${buff.kind}-${idx}`}
@@ -417,7 +414,7 @@ export function CityModal({
                           {item.description}
                         </p>
                         <div className="mt-2 font-mono text-[10px] text-[#3a5943]">
-                          Hồi +{item.staminaRestore} TL · +{formatBigNumber(item.xpInstant)} Tu Vi ngay · {item.buffCharges} lượt
+                          +{item.foodRestore} Thức ăn · +{item.hpRestore} Máu · +{item.staminaRestore} TL · +{formatBigNumber(item.xpInstant)} Tu Vi · {item.buffCharges} lượt
                         </div>
                       </div>
                       <button
@@ -474,7 +471,7 @@ export function CityModal({
                             </span>
                           </div>
                           <div className="mt-1 font-mono text-[11px] text-[#52483b] tabular-nums">
-                            {BIOME_LABELS[entry.biome]} · Kỷ lục {entry.weightKg.toFixed(2)} kg · ~{formatBigNumber(unitPrice)} xu/con
+                            {BIOME_LABELS[entry.biome]} · Kỷ lục {formatWeightVi(entry.weightKg)} · ~{formatBigNumber(unitPrice)} xu/con
                           </div>
                         </div>
                         <div className="mt-3 flex gap-2">
@@ -502,7 +499,11 @@ export function CityModal({
           )}
 
           {tab === 'maps' && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-3">
+              <div className="wood-card rounded-md p-3 text-xs text-[#4a4134]">
+                Thế giới mở nay <strong>vô hạn theo seed</strong> — <strong>Hồ Phóng Xạ</strong> không còn cổng dịch chuyển riêng mà xuất hiện tự nhiên bên trong <strong>Hệ sinh thái Phóng Xạ</strong> rải rác khắp bản đồ (đi càng xa, cấp độ hồ và phần thưởng càng lớn, không giới hạn cấp).
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {TREASURE_MAPS.map((map) => {
                 const charges = rpg.ownedMaps[map.id] ?? 0;
                 const isActive = rpg.activeMapId === map.id && charges > 0;
@@ -555,6 +556,7 @@ export function CityModal({
                   </div>
                 );
               })}
+              </div>
             </div>
           )}
 
@@ -626,25 +628,11 @@ export function CityModal({
                       · Sức mạnh: <strong>{hud.playerPowerDisplay}</strong>
                     </p>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={onMeditate}
-                      disabled={rpg.stamina < 15 || !rpg.cultivation.pathId}
-                      className="hud-btn flex items-center gap-1.5 rounded px-3.5 py-2 text-xs font-semibold disabled:opacity-45"
-                    >
-                      <Flame className="h-3.5 w-3.5 text-[#c94a29]" />
-                      Bế quan (-15 TL)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onBreakthrough}
-                      disabled={!readyBreakthrough}
-                      className="amber-btn flex items-center gap-1.5 rounded px-4 py-2 text-xs font-bold disabled:opacity-45"
-                    >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center gap-1.5 rounded border border-[#2d6a4f] bg-[#e2efe6] px-3 py-1.5 text-xs font-bold text-[#2d6a4f]">
                       <Sparkles className="h-3.5 w-3.5" />
-                      {readyBreakthrough ? 'Đột phá ngay!' : 'Chưa đủ Tu Vi'}
-                    </button>
+                      Tự động đột phá vô hạn khi đủ Tu Vi
+                    </div>
                   </div>
                 </div>
 
@@ -667,10 +655,10 @@ export function CityModal({
                 </div>
               </div>
 
-              {/* Pick 1 of 5 Paths */}
+              {/* Pick 1 of 10+ Paths */}
               <div>
                 <h4 className="mb-2 font-display text-lg font-bold text-[#21261e]">
-                  Chọn 1 hệ Công Pháp tu luyện
+                  Chọn 1 trong {CULTIVATION_PATHS.length} hệ Công Pháp tu luyện
                 </h4>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   {CULTIVATION_PATHS.map((path) => {
@@ -719,7 +707,7 @@ export function CityModal({
               {/* Realm ladder preview */}
               <div className="wood-card rounded-md p-3">
                 <div className="mb-2 text-xs font-bold text-[#21261e]">
-                  Thang 10 Đại Cảnh Giới (mỗi cảnh giới tăng vọt sức mạnh)
+                  Vô Hạn Cảnh Giới (Tự động đột phá qua {REALM_DEFINITIONS.length}+ cảnh giới &amp; Hỗn Độn vô tận)
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
                   {REALM_DEFINITIONS.map((r) => {
@@ -747,118 +735,6 @@ export function CityModal({
             </div>
           )}
 
-          {tab === 'radiation' && (
-            <div className="space-y-4">
-              <div className="wood-card rounded-md p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h3 className="font-display text-xl font-bold text-[#21261e]">
-                      Cổng Hồ Phóng Xạ Cấp 1 – 100
-                    </h3>
-                    <p className="mt-1 text-xs text-[#52483b]">
-                      Mỗi cấp độ, sức mạnh thủy quái tăng theo hàm mũ cực lớn (<strong>Cấp 100 mạnh hơn Cấp 1 trên 10²⁰ lần!</strong>). Hãy câu cá tại cấp cao nhất đang mở để mở khóa cấp tiếp theo.
-                    </p>
-                  </div>
-                  <div className="font-mono text-xs font-bold text-[#2d6a4f] tabular-nums">
-                    Đã mở: Cấp {rpg.maxUnlockedRadLevel}/100
-                  </div>
-                </div>
-
-                {/* Slider */}
-                <div className="mt-4">
-                  <div className="flex items-center justify-between text-xs font-bold text-[#21261e]">
-                    <span>Chọn cấp Hồ Phóng Xạ</span>
-                    <span className="font-mono text-sm text-[#4e7a14] tabular-nums">
-                      Cấp {selectedRadLevel}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={1}
-                    max={100}
-                    value={selectedRadLevel}
-                    onChange={(e) => setSelectedRadLevel(Number(e.target.value))}
-                    className="mt-2 w-full accent-[#5d991c]"
-                  />
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {[1, 5, 10, 20, 35, 50, 75, 100].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setSelectedRadLevel(preset)}
-                        className={`rounded border px-2.5 py-1 font-mono text-[11px] font-semibold ${
-                          selectedRadLevel === preset
-                            ? 'border-[#4e7a14] bg-[#4e7a14] text-white'
-                            : preset <= rpg.maxUnlockedRadLevel
-                            ? 'border-[#b9aa90] bg-[#efe7d8] text-[#21261e] hover:bg-[#f7f1e6]'
-                            : 'border-[#c8bba4] bg-[#e5ddd0] text-[#7c7060]'
-                        }`}
-                      >
-                        Lv.{preset}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Power Comparison */}
-                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div className="rounded border border-[#b9aa90] bg-[#f4ede0] p-3 text-center">
-                    <div className="text-[11px] font-semibold text-[#5b5040]">Lực của bạn</div>
-                    <div className="mt-1 font-mono text-lg font-bold text-[#2d6a4f] tabular-nums">
-                      {hud.playerPowerDisplay}
-                    </div>
-                  </div>
-                  <div className="rounded border border-[#b9aa90] bg-[#f4ede0] p-3 text-center">
-                    <div className="text-[11px] font-semibold text-[#5b5040]">Lực cá Cấp {selectedRadLevel}</div>
-                    <div className="mt-1 font-mono text-lg font-bold text-[#a33b2e] tabular-nums">
-                      {formatBigNumber(selectedRadPower)}
-                    </div>
-                  </div>
-                  <div className="rounded border border-[#b9aa90] bg-[#f4ede0] p-3 text-center">
-                    <div className="text-[11px] font-semibold text-[#5b5040]">Hệ số thưởng</div>
-                    <div className="mt-1 font-mono text-xs font-bold text-[#6e4b16] tabular-nums">
-                      Xu x{formatBigNumber(getRadiationCoinMult(selectedRadLevel))}
-                    </div>
-                    <div className="font-mono text-xs font-bold text-[#5a3b82] tabular-nums">
-                      Tu Vi x{formatBigNumber(getRadiationXpMult(selectedRadLevel))}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-                  <div
-                    className={`text-xs font-bold ${
-                      powerRatio >= 1.2
-                        ? 'text-[#2d6a4f]'
-                        : powerRatio >= 0.45
-                        ? 'text-[#9e6514]'
-                        : 'text-[#a33b2e]'
-                    }`}
-                  >
-                    {powerRatio >= 1.2
-                      ? 'Đánh giá: Áp đảo dễ dàng'
-                      : powerRatio >= 0.45
-                      ? 'Đánh giá: Thử thách vừa sức'
-                      : 'Đánh giá: Cực kỳ nguy hiểm — nên đột phá cảnh giới trước!'}
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={!radUnlocked}
-                    onClick={() => {
-                      onTravelRadiation(selectedRadLevel);
-                      onClose();
-                    }}
-                    className="primary-btn rounded px-5 py-2.5 text-xs font-bold disabled:opacity-45"
-                  >
-                    {radUnlocked
-                      ? `Vào Hồ Phóng Xạ Cấp ${selectedRadLevel}`
-                      : `Chưa mở khoá (cần vượt cấp ${selectedRadLevel - 1})`}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>

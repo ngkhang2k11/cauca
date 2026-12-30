@@ -549,6 +549,7 @@ export type FishingPhase =
   | 'waiting'
   | 'bite'
   | 'reeling'
+  | 'rod_clash'
   | 'caught'
   | 'escaped';
 
@@ -608,17 +609,45 @@ export interface RemotePeerState {
   name: string;
   x: number;
   y: number;
+  vx?: number;
+  vy?: number;
   facing: Facing;
   moving: boolean;
   fishingPhase: FishingPhase;
   bobberX: number;
   bobberY: number;
+  worldLayer?: WorldLayer;
+  rodLevel?: number;
+  power?: number;
+  reeling?: boolean;
+  pullForce?: number;
+  seq?: number;
+  ts?: number;
   colorVariant: number;
   lastCatchName?: string;
   lastCatchAt?: number;
   emote?: string;
   emoteAt?: number;
   updatedAt: number;
+}
+
+export interface RodClashHudInfo {
+  clashId: string;
+  opponentId: string;
+  opponentName: string;
+  /** 0 = local wins, 50 = center, 100 = opponent wins */
+  progressPct: number;
+  tension: number;
+  localPullDisplay: string;
+  opponentPullDisplay: string;
+  isBeingDragged: boolean;
+  distanceToKnot: number;
+}
+
+export interface PendingClashInvite {
+  peerId: string;
+  peerName: string;
+  receivedAt: number;
 }
 
 export interface P2PStatusInfo {
@@ -693,4 +722,9 @@ export interface HudSnapshot {
     coachTip: string | null;
     assistCooldown: number;
   } | null;
+  // P2P Rod Tug-of-War & drag feedback
+  activeClash: RodClashHudInfo | null;
+  isBeingDragged: boolean;
+  nearPeer: { id: string; name: string; distance: number; sameLayer: boolean; layerLabel: string } | null;
+  pendingClashInvite: PendingClashInvite | null;
 }

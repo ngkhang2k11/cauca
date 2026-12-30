@@ -12,7 +12,7 @@ import {
 } from 'firebase/firestore';
 import { sanitizeSeed } from '../game/rng';
 import { chunkIceCandidates, parseIcePayload } from '../game/syncHelpers';
-import type { FishingPhase, Facing, P2PStatusInfo, RemotePeerState } from '../game/types';
+import type { FishingPhase, Facing, P2PStatusInfo, RemotePeerState, WorldLayer } from '../game/types';
 import { OperationType, auth, db, handleFirestoreError } from './firebase';
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -29,18 +29,48 @@ function makeSignalId(): string {
   return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+export type PeerPacketType =
+  | 'state'
+  | 'catch'
+  | 'wave'
+  | 'clash_invite'
+  | 'clash_accept'
+  | 'clash_decline'
+  | 'clash_start'
+  | 'clash_state'
+  | 'clash_pull'
+  | 'clash_end';
+
 export interface PeerSyncPacket {
-  type: 'state' | 'catch' | 'wave';
+  type: PeerPacketType;
+  seq?: number;
+  ts?: number;
   x: number;
   y: number;
+  vx?: number;
+  vy?: number;
   facing: Facing;
   moving: boolean;
   fishingPhase: FishingPhase;
   bobberX: number;
   bobberY: number;
+  worldLayer?: WorldLayer;
+  rodLevel?: number;
+  power?: number;
+  reeling?: boolean;
+  pullForce?: number;
   name: string;
   colorVariant: number;
   catchName?: string;
+  // Tug-of-war clash payload
+  clashId?: string;
+  knotX?: number;
+  knotY?: number;
+  /** Progress from host perspective: -1 = host wins, +1 = guest wins */
+  clashProgress?: number;
+  clashTension?: number;
+  winnerRole?: 'host' | 'guest' | 'draw';
+  clashReason?: string;
 }
 
 export interface P2PCallbacks {
@@ -50,12 +80,28 @@ export interface P2PCallbacks {
   onWorldSeedSync: (seed: string) => void;
 }
 
+const iceServers: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
+];
+
+if (import.meta.env.VITE_TURN_URL) {
+  iceServers.push({
+    urls: import.meta.env.VITE_TURN_URL,
+    username: import.meta.env.VITE_TURN_USERNAME || undefined,
+    credential: import.meta.env.VITE_TURN_CREDENTIAL || undefined,
+  });
+}
+
 const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ],
+  iceServers,
 };
+
+function isReliablePacket(type: PeerPacketType): boolean {
+  return type !== 'state';
+}
 
 export class P2PSessionManager {
   private callbacks: P2PCallbacks;
@@ -64,7 +110,8 @@ export class P2PSessionManager {
   private remoteUid: string | null = null;
   private peerName: string | null = null;
   private pc: RTCPeerConnection | null = null;
-  private dc: RTCDataChannel | null = null;
+  private dcState: RTCDataChannel | null = null;
+  private dcEvents: RTCDataChannel | null = null;
   private unsubRoom: (() => void) | null = null;
   private unsubSignals: (() => void) | null = null;
   private seenSignalIds = new Set<string>();
@@ -72,9 +119,14 @@ export class P2PSessionManager {
   private outgoingIceBatch: RTCIceCandidateInit[] = [];
   private iceBatchTimer: ReturnType<typeof setTimeout> | null = null;
   private offerSent = false;
+  private seqCounter = 0;
 
   constructor(callbacks: P2PCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  public getRole(): 'host' | 'guest' | null {
+    return this.role;
   }
 
   private emitStatus(status: Partial<P2PStatusInfo> & { mode: P2PStatusInfo['mode']; message: string }): void {
@@ -110,6 +162,7 @@ export class P2PSessionManager {
     this.cleanupWebRTC();
     this.remoteUid = remoteUid;
     this.pendingIce = [];
+    this.seqCounter = 0;
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     this.pc = pc;
@@ -118,10 +171,9 @@ export class P2PSessionManager {
       if (event.candidate && this.remoteUid) {
         this.outgoingIceBatch.push(event.candidate.toJSON());
         if (this.iceBatchTimer === null) {
-          this.iceBatchTimer = setTimeout(() => this.flushOutgoingIce(), 900);
+          this.iceBatchTimer = setTimeout(() => this.flushOutgoingIce(), 700);
         }
       } else if (!event.candidate) {
-        // Gathering complete — send all buffered candidates in one minimal batch immediately.
         this.flushOutgoingIce();
       }
     };
@@ -153,7 +205,13 @@ export class P2PSessionManager {
     };
 
     const bindChannel = (channel: RTCDataChannel) => {
-      this.dc = channel;
+      const isEvents = channel.label === 'fishing-events';
+      if (isEvents) {
+        this.dcEvents = channel;
+      } else {
+        this.dcState = channel;
+      }
+
       channel.onopen = () => {
         // Detach Firestore signal listener once direct WebRTC DataChannel is live (0 ongoing Firestore ops).
         if (this.unsubSignals) {
@@ -165,11 +223,15 @@ export class P2PSessionManager {
           message: `Đang câu chung P2P cùng ${this.peerName ?? 'bạn câu'}.`,
         });
       };
+
       channel.onclose = () => {
-        if (this.remoteUid) {
-          this.callbacks.onPeerLeft(this.remoteUid);
+        if (this.dcState?.readyState !== 'open' && this.dcEvents?.readyState !== 'open') {
+          if (this.remoteUid) {
+            this.callbacks.onPeerLeft(this.remoteUid);
+          }
         }
       };
+
       channel.onmessage = (event) => {
         try {
           const parsed = JSON.parse(String(event.data)) as PeerSyncPacket;
@@ -183,8 +245,12 @@ export class P2PSessionManager {
     };
 
     if (isInitiator) {
-      const dc = pc.createDataChannel('fishing-sync', { ordered: false, maxRetransmits: 1 });
-      bindChannel(dc);
+      // Fast unordered channel for continuous motion & bobber sync (no head-of-line blocking!)
+      const fast = pc.createDataChannel('fishing-sync', { ordered: false, maxRetransmits: 0 });
+      bindChannel(fast);
+      // Reliable ordered channel for catches, waves, clash invites & authoritative tug-of-war events
+      const reliable = pc.createDataChannel('fishing-events', { ordered: true });
+      bindChannel(reliable);
     } else {
       pc.ondatachannel = (event) => bindChannel(event.channel);
     }
@@ -254,226 +320,222 @@ export class P2PSessionManager {
     senderUid: string,
     kind: string,
     payload: string,
-    signalId: string
+    _signalId: string
   ): Promise<void> {
     try {
       if (kind === 'offer') {
-        this.setupPeerConnection(senderUid, false);
-        if (!this.pc) return;
-        const desc = JSON.parse(payload) as RTCSessionDescriptionInit;
-        await this.pc.setRemoteDescription(new RTCSessionDescription(desc));
+        if (this.role !== 'guest') return;
+        if (!this.pc) this.setupPeerConnection(senderUid, false);
+        const pc = this.pc;
+        if (!pc) return;
+        const offer = JSON.parse(payload) as RTCSessionDescriptionInit;
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
         await this.flushPendingIce();
-        const answer = await this.pc.createAnswer();
-        await this.pc.setLocalDescription(answer);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
         await this.sendSignal(senderUid, 'answer', JSON.stringify(answer));
       } else if (kind === 'answer') {
-        if (!this.pc) return;
-        const desc = JSON.parse(payload) as RTCSessionDescriptionInit;
-        await this.pc.setRemoteDescription(new RTCSessionDescription(desc));
+        if (this.role !== 'host' || !this.pc) return;
+        const answer = JSON.parse(payload) as RTCSessionDescriptionInit;
+        await this.pc.setRemoteDescription(new RTCSessionDescription(answer));
         await this.flushPendingIce();
       } else if (kind === 'ice') {
-        const candidates = parseIcePayload(payload);
+        const candidates = parseIcePayload(payload) as RTCIceCandidateInit[];
         for (const cand of candidates) {
+          if (!cand || typeof cand !== 'object') continue;
           if (this.pc && this.pc.remoteDescription) {
             try {
               await this.pc.addIceCandidate(new RTCIceCandidate(cand));
             } catch {
-              // ignore stale ICE candidate
+              // ignore stale ICE
             }
           } else {
             this.pendingIce.push(cand);
           }
         }
       }
-      // Intentionally omit deleteDoc here to avoid paying an extra Firestore write unit per signal.
-      // Listener detaches automatically once WebRTC DataChannel opens.
     } catch {
-      this.emitStatus({ mode: 'error', message: 'Không thể hoàn tất bắt tay WebRTC P2P.' });
+      this.emitStatus({
+        mode: 'error',
+        message: 'Không hoàn tất bắt tay WebRTC. Hãy thử tạo/vào lại phòng.',
+      });
     }
   }
 
-  public async createRoom(worldSeed: string, hostDisplayName: string): Promise<string> {
+  public async createRoom(worldSeed: string, playerName: string): Promise<string | null> {
     const uid = auth.currentUser?.uid;
-    if (!uid) throw new Error('Vui lòng vào bằng thiết bị hoặc đăng nhập Google trước khi mở phòng P2P.');
+    if (!uid) {
+      this.emitStatus({
+        mode: 'error',
+        message: 'Vui lòng bấm Chơi bằng thiết bị (hoặc Đăng nhập Google) trước khi tạo phòng P2P.',
+      });
+      return null;
+    }
 
     await this.leaveRoom();
-
-    const code = makeRoomCode();
-    const cleanSeed = sanitizeSeed(worldSeed);
-    const cleanName = (hostDisplayName || 'Người câu').trim().slice(0, 32) || 'Người câu';
-
-    this.roomId = code;
+    const roomId = makeRoomCode();
+    const safeSeed = sanitizeSeed(worldSeed);
+    const safeName = playerName.trim().slice(0, 24) || 'Chủ phòng';
+    this.roomId = roomId;
     this.role = 'host';
-    this.peerName = null;
     this.offerSent = false;
-    this.emitStatus({ mode: 'creating', message: 'Đang tạo phòng P2P...' });
+    this.seenSignalIds.clear();
 
-    const path = `rooms/${code}`;
+    this.emitStatus({ mode: 'creating', message: `Đang mở phòng ${roomId}...` });
+
+    const roomPath = `rooms/${roomId}`;
     try {
-      await setDoc(doc(db, 'rooms', code), {
-        roomId: code,
+      await setDoc(doc(db, 'rooms', roomId), {
         hostUid: uid,
-        hostName: cleanName,
-        worldSeed: cleanSeed,
+        hostName: safeName,
         guestUid: '',
         guestName: '',
+        worldSeed: safeSeed,
         status: 'waiting',
-        createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
-      this.roomId = null;
-      this.role = null;
-      handleFirestoreError(error, OperationType.CREATE, path);
+      handleFirestoreError(error, OperationType.CREATE, roomPath);
+      this.emitStatus({ mode: 'error', message: 'Không thể tạo phòng P2P trên Firebase.' });
+      return null;
     }
 
+    this.subscribeSignals();
     this.emitStatus({
       mode: 'waiting',
-      message: `Mã phòng ${code} sẵn sàng. Gửi cho bạn câu để cùng vào thế giới ${cleanSeed}.`,
+      message: `Mã phòng ${roomId} đã sẵn sàng. Gửi mã cho bạn bè vào cùng.`,
     });
 
     this.unsubRoom = onSnapshot(
-      doc(db, 'rooms', code),
+      doc(db, 'rooms', roomId),
       (snap) => {
         if (!snap.exists()) return;
         const data = snap.data();
         const guestUid = String(data.guestUid ?? '');
         const guestName = String(data.guestName ?? '');
-        const status = String(data.status ?? '');
-
-        if (status === 'connected' && guestUid && guestUid !== uid) {
+        if (guestUid && guestUid !== uid && !this.offerSent) {
+          this.offerSent = true;
           this.peerName = guestName || 'Bạn câu';
-          if (!this.offerSent) {
-            this.offerSent = true;
-            this.emitStatus({
-              mode: 'connecting',
-              message: `${this.peerName} đã vào phòng, đang thiết lập kênh P2P...`,
-            });
-            this.setupPeerConnection(guestUid, true);
-            this.subscribeSignals();
-            if (this.pc) {
-              void this.pc
-                .createOffer()
-                .then(async (offer) => {
-                  await this.pc?.setLocalDescription(offer);
-                  await this.sendSignal(guestUid, 'offer', JSON.stringify(offer));
-                })
-                .catch(() => {
-                  this.emitStatus({ mode: 'error', message: 'Lỗi tạo lời mời kết nối P2P.' });
-                });
-            }
-          }
-        } else if (status === 'waiting' && this.offerSent) {
-          if (this.remoteUid) this.callbacks.onPeerLeft(this.remoteUid);
-          this.offerSent = false;
-          this.peerName = null;
-          this.cleanupWebRTC();
           this.emitStatus({
-            mode: 'waiting',
-            message: `Bạn câu đã rời phòng. Mã ${code} vẫn đang mở chờ người mới.`,
+            mode: 'connecting',
+            message: `${this.peerName} đã vào phòng. Đang nối WebRTC...`,
           });
+          this.setupPeerConnection(guestUid, true);
+          void (async () => {
+            if (!this.pc) return;
+            const offer = await this.pc.createOffer();
+            await this.pc.setLocalDescription(offer);
+            await this.sendSignal(guestUid, 'offer', JSON.stringify(offer));
+          })();
         }
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, path);
+        handleFirestoreError(error, OperationType.GET, roomPath);
       }
     );
 
-    return code;
+    return roomId;
   }
 
-  public async joinRoom(rawCode: string, guestDisplayName: string): Promise<string> {
+  public async joinRoom(rawCode: string, playerName: string): Promise<string | null> {
     const uid = auth.currentUser?.uid;
-    if (!uid) throw new Error('Vui lòng vào bằng thiết bị hoặc đăng nhập Google trước khi vào phòng P2P.');
+    if (!uid) {
+      this.emitStatus({
+        mode: 'error',
+        message: 'Vui lòng bấm Chơi bằng thiết bị (hoặc Đăng nhập Google) trước khi vào phòng P2P.',
+      });
+      return null;
+    }
 
-    const code = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-    if (code.length < 4) throw new Error('Mã phòng cần ít nhất 4 ký tự.');
+    const roomId = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    if (roomId.length < 4) {
+      this.emitStatus({ mode: 'error', message: 'Mã phòng gồm 4 ký tự chữ hoặc số.' });
+      return null;
+    }
 
     await this.leaveRoom();
-    this.emitStatus({ mode: 'joining', roomId: code, role: 'guest', message: `Đang tìm phòng ${code}...` });
-
-    const roomRef = doc(db, 'rooms', code);
-    const path = `rooms/${code}`;
-    let snap;
-    try {
-      snap = await getDoc(roomRef);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
-    }
-
-    if (!snap.exists()) {
-      this.emitStatus({ mode: 'error', roomId: null, role: null, message: `Không tìm thấy phòng ${code}.` });
-      throw new Error(`Không tìm thấy phòng ${code}.`);
-    }
-
-    const data = snap.data();
-    if (data.status === 'closed') {
-      throw new Error('Phòng này đã đóng.');
-    }
-    if (data.hostUid === uid) {
-      throw new Error('Bạn đang là chủ phòng này.');
-    }
-    if (data.status === 'connected' && data.guestUid && data.guestUid !== uid) {
-      throw new Error('Phòng này đã đủ 2 người câu.');
-    }
-
-    const cleanName = (guestDisplayName || 'Bạn câu').trim().slice(0, 32) || 'Bạn câu';
-    const seed = sanitizeSeed(String(data.worldSeed ?? 'SUOI-7K4M'));
-
-    try {
-      await updateDoc(roomRef, {
-        guestUid: uid,
-        guestName: cleanName,
-        status: 'connected',
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-
-    this.roomId = code;
+    this.roomId = roomId;
     this.role = 'guest';
-    this.peerName = String(data.hostName ?? 'Chủ phòng');
-    this.remoteUid = String(data.hostUid);
-    this.callbacks.onWorldSeedSync(seed);
-    this.subscribeSignals();
+    this.seenSignalIds.clear();
+    this.emitStatus({ mode: 'joining', message: `Đang tìm phòng ${roomId}...` });
 
-    this.emitStatus({
-      mode: 'connecting',
-      message: `Đã vào phòng ${code} (${seed}), đang kết nối P2P với ${this.peerName}...`,
-    });
-
-    this.unsubRoom = onSnapshot(
-      roomRef,
-      (updatedSnap) => {
-        if (!updatedSnap.exists()) return;
-        const r = updatedSnap.data();
-        if (r.status === 'closed') {
-          if (this.remoteUid) this.callbacks.onPeerLeft(this.remoteUid);
-          void this.leaveRoom();
-          this.emitStatus({
-            mode: 'offline',
-            roomId: null,
-            role: null,
-            peerName: null,
-            message: 'Chủ phòng đã đóng phòng.',
-          });
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, path);
+    const roomRef = doc(db, 'rooms', roomId);
+    const roomPath = `rooms/${roomId}`;
+    try {
+      const snap = await getDoc(roomRef);
+      if (!snap.exists()) {
+        this.emitStatus({ mode: 'error', message: `Không tìm thấy phòng ${roomId}.` });
+        this.roomId = null;
+        this.role = null;
+        return null;
       }
-    );
+      const data = snap.data();
+      const hostUid = String(data.hostUid ?? '');
+      const hostName = String(data.hostName ?? 'Chủ phòng');
+      const seed = sanitizeSeed(String(data.worldSeed ?? ''));
+      const status = String(data.status ?? '');
+      const existingGuest = String(data.guestUid ?? '');
 
-    return seed;
+      if (status === 'closed') {
+        this.emitStatus({ mode: 'error', message: 'Phòng này đã đóng.' });
+        this.roomId = null;
+        this.role = null;
+        return null;
+      }
+      if (existingGuest && existingGuest !== uid) {
+        this.emitStatus({ mode: 'error', message: 'Phòng đã đủ 2 người câu.' });
+        this.roomId = null;
+        this.role = null;
+        return null;
+      }
+
+      this.peerName = hostName;
+      this.callbacks.onWorldSeedSync(seed);
+      this.subscribeSignals();
+
+      if (hostUid && hostUid !== uid) {
+        this.setupPeerConnection(hostUid, false);
+        await updateDoc(roomRef, {
+          guestUid: uid,
+          guestName: playerName.trim().slice(0, 24) || 'Bạn câu',
+          status: 'active',
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      this.emitStatus({
+        mode: 'connecting',
+        message: `Đã vào phòng ${roomId}. Đang nối thẳng tới ${hostName}...`,
+      });
+      return seed;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, roomPath);
+      this.emitStatus({ mode: 'error', message: 'Không thể tham gia phòng P2P.' });
+      return null;
+    }
   }
 
   public sendPacket(packet: PeerSyncPacket): void {
-    if (!this.dc || this.dc.readyState !== 'open') return;
-    try {
-      this.dc.send(JSON.stringify(packet));
-    } catch {
-      // ignore transient channel backpressure
+    const seq = ++this.seqCounter;
+    const payload = JSON.stringify({ ...packet, seq, ts: Date.now() });
+    const wantReliable = isReliablePacket(packet.type);
+    const primary = wantReliable ? this.dcEvents : this.dcState;
+    const fallback = wantReliable ? this.dcState : this.dcEvents;
+
+    if (primary && primary.readyState === 'open') {
+      try {
+        // Drop overly queued unreliable state frames so latency never accumulates
+        if (!wantReliable && primary.bufferedAmount > 8192) return;
+        primary.send(payload);
+      } catch {
+        // ignore transient send error
+      }
+    } else if (fallback && fallback.readyState === 'open') {
+      try {
+        fallback.send(payload);
+      } catch {
+        // ignore transient send error
+      }
     }
   }
 
@@ -491,7 +553,6 @@ export class P2PSessionManager {
       this.unsubSignals = null;
     }
     this.cleanupWebRTC();
-    this.seenSignalIds.clear();
 
     this.roomId = null;
     this.role = null;
@@ -540,17 +601,20 @@ export class P2PSessionManager {
       this.iceBatchTimer = null;
     }
     this.outgoingIceBatch = [];
-    if (this.dc) {
-      this.dc.onmessage = null;
-      this.dc.onopen = null;
-      this.dc.onclose = null;
+    for (const ch of [this.dcState, this.dcEvents]) {
+      if (!ch) continue;
+      ch.onmessage = null;
+      ch.onopen = null;
+      ch.onclose = null;
       try {
-        this.dc.close();
+        ch.close();
       } catch {
         // noop
       }
-      this.dc = null;
     }
+    this.dcState = null;
+    this.dcEvents = null;
+
     if (this.pc) {
       this.pc.onicecandidate = null;
       this.pc.onicegatheringstatechange = null;
@@ -569,14 +633,23 @@ export class P2PSessionManager {
 export function packetToRemotePeer(id: string, p: PeerSyncPacket): RemotePeerState {
   return {
     id,
-    name: p.name.slice(0, 24),
+    name: String(p.name ?? 'Bạn câu').slice(0, 24),
     x: p.x,
     y: p.y,
+    vx: p.vx ?? 0,
+    vy: p.vy ?? 0,
     facing: p.facing,
     moving: p.moving,
     fishingPhase: p.fishingPhase,
     bobberX: p.bobberX,
     bobberY: p.bobberY,
+    worldLayer: p.worldLayer,
+    rodLevel: p.rodLevel,
+    power: p.power,
+    reeling: p.reeling,
+    pullForce: p.pullForce,
+    seq: p.seq,
+    ts: p.ts,
     colorVariant: p.colorVariant,
     lastCatchName: p.type === 'catch' ? p.catchName : undefined,
     lastCatchAt: p.type === 'catch' ? Date.now() : undefined,

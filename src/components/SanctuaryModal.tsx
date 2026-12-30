@@ -14,7 +14,7 @@ import {
   computePondPassiveStones,
   getWeatherDef,
 } from '../game/advancedSystems';
-import { canBreakthrough, formatBigNumber } from '../game/cultivation';
+import { canBreakthrough, formatBigNumber, formatWeightVi } from '../game/cultivation';
 import { TOURNAMENT_RIVALS } from '../game/tournament';
 import type { HudSnapshot } from '../game/types';
 
@@ -215,7 +215,7 @@ export function SanctuaryModal({
                           </button>
                         </div>
                         <div className="mt-1 font-mono text-[10px] text-[#52483b]">
-                          {fish.weightKg.toFixed(2)} kg · {fish.rarity}
+                          {formatWeightVi(fish.weightKg)} · {fish.rarity}
                         </div>
                         <div className="mt-2 flex gap-1.5">
                           <button

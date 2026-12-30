@@ -1,21 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { CityModal, type CityTab } from './components/CityModal';
-import { CodexModal } from './components/CodexModal';
+import type { CityTab } from './components/CityModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GameHud } from './components/GameHud';
-import { P2PModal } from './components/P2PModal';
-import { SanctuaryModal, type SanctuaryTab } from './components/SanctuaryModal';
-import { SaveSlotsModal } from './components/SaveSlotsModal';
+import type { SanctuaryTab } from './components/SanctuaryModal';
 import { TitleScreen } from './components/TitleScreen';
-import { TournamentModal } from './components/TournamentModal';
+
+const CityModal = lazy(() => import('./components/CityModal').then((m) => ({ default: m.CityModal })));
+const CodexModal = lazy(() => import('./components/CodexModal').then((m) => ({ default: m.CodexModal })));
+const P2PModal = lazy(() => import('./components/P2PModal').then((m) => ({ default: m.P2PModal })));
+const SanctuaryModal = lazy(() => import('./components/SanctuaryModal').then((m) => ({ default: m.SanctuaryModal })));
+const SaveSlotsModal = lazy(() => import('./components/SaveSlotsModal').then((m) => ({ default: m.SaveSlotsModal })));
+const TournamentModal = lazy(() => import('./components/TournamentModal').then((m) => ({ default: m.TournamentModal })));
 import { createInitialRpgState } from './game/citySystems';
 import { formatBigNumber } from './game/cultivation';
 import { FishingWorldEngine } from './game/engine';
 import { generateRandomSeed, sanitizeSeed } from './game/rng';
 import type { HudSnapshot, P2PStatusInfo, SaveSlotData } from './game/types';
 import { getAccountLabel, linkDeviceToGoogle, signInWithDevice, signInWithGoogle, signOutUser, subscribeAuth } from './services/firebase';
-import { P2PSessionManager, packetToRemotePeer } from './services/p2p';
+import { P2PSessionManager } from './services/p2p';
 import {
   SAVE_SLOT_IDS,
   type SaveCloudResult,
@@ -82,6 +85,10 @@ const INITIAL_HUD: HudSnapshot = {
   nearAiRival: null,
   activeDuel: null,
   activeRaidInfo: null,
+  activeClash: null,
+  isBeingDragged: false,
+  nearPeer: null,
+  pendingClashInvite: null,
 };
 
 function FishingGameApp() {
@@ -140,9 +147,12 @@ function FishingGameApp() {
   // Initialize P2P manager once
   useEffect(() => {
     const mgr = new P2PSessionManager({
-      onStatus: (status) => setP2pStatus(status),
+      onStatus: (status) => {
+        setP2pStatus(status);
+        engineRef.current?.setP2PRole(status.mode === 'connected' ? status.role : null);
+      },
       onPeerPacket: (peerId, packet) => {
-        engineRef.current?.applyRemotePeer(packetToRemotePeer(peerId, packet));
+        engineRef.current?.applyRemotePacket(peerId, packet);
       },
       onPeerLeft: (peerId) => {
         engineRef.current?.removeRemotePeer(peerId);
@@ -259,7 +269,7 @@ function FishingGameApp() {
   };
 
   const handleSeedChange = (raw: string) => {
-    const cleaned = raw.toUpperCase().replace(/[^A-Z0-9\-_]/g, '').slice(0, 20);
+    const cleaned = raw.toUpperCase().replace(/[^A-Z0-9\-_]/g, '');
     setSeedInput(cleaned);
     if (cleaned.length >= 2) {
       engineRef.current?.setSeed(cleaned, true);
@@ -346,6 +356,7 @@ function FishingGameApp() {
     if (!p2pRef.current) return;
     const name = getAccountLabel(user);
     const roomSeed = await p2pRef.current.joinRoom(code, name);
+    if (!roomSeed) return;
     setSeedInput(roomSeed);
     engineRef.current?.setSeed(roomSeed, true);
     engineRef.current?.startGame();
@@ -414,6 +425,10 @@ function FishingGameApp() {
           onTogglePause={openPauseToggle}
           onDismissCatch={() => engineRef.current?.dismissCatch()}
           onInteractPortal={() => engineRef.current?.interactPortal()}
+          onInvitePeerClash={() => engineRef.current?.invitePeerToClash()}
+          onAcceptPeerClash={() => engineRef.current?.acceptPeerClash()}
+          onDeclinePeerClash={() => engineRef.current?.declinePeerClash()}
+          onCancelPeerClash={() => engineRef.current?.cancelPeerClash()}
         />
       )}
 
@@ -476,106 +491,117 @@ function FishingGameApp() {
         </div>
       )}
 
-      {/* Save Slots Modal (1–3) */}
-      <SaveSlotsModal
-        open={activeModal === 'saves'}
-        onClose={() => setActiveModal('none')}
-        user={user}
-        slots={slots ?? EMPTY_SLOTS}
-        currentSeed={hud.worldSeed}
-        currentCoords={{ x: hud.playerX, y: hud.playerY }}
-        currentCoins={hud.coins}
-        currentCaught={hud.totalCaught}
-        isPlaying={hud.screen !== 'title'}
-        busySlot={busySlot}
-        onSignIn={() => void handleSignIn()}
-        onDeviceSignIn={() => void handleDeviceSignIn()}
-        onLinkGoogle={() => void handleLinkGoogle()}
-        onSaveSlot={handleSaveSlot}
-        onLoadSlot={handleLoadSlot}
-        onDeleteSlot={handleDeleteSlot}
-        onRefreshSlots={user ? handleRefreshCloudSlots : undefined}
-      />
+      <Suspense fallback={null}>
+        {/* Save Slots Modal (1–3) */}
+        {activeModal === 'saves' && (
+          <SaveSlotsModal
+            open
+            onClose={() => setActiveModal('none')}
+            user={user}
+            slots={slots ?? EMPTY_SLOTS}
+            currentSeed={hud.worldSeed}
+            currentCoords={{ x: hud.playerX, y: hud.playerY }}
+            currentCoins={hud.coins}
+            currentCaught={hud.totalCaught}
+            isPlaying={hud.screen !== 'title'}
+            busySlot={busySlot}
+            onSignIn={() => void handleSignIn()}
+            onDeviceSignIn={() => void handleDeviceSignIn()}
+            onLinkGoogle={() => void handleLinkGoogle()}
+            onSaveSlot={handleSaveSlot}
+            onLoadSlot={handleLoadSlot}
+            onDeleteSlot={handleDeleteSlot}
+            onRefreshSlots={user ? handleRefreshCloudSlots : undefined}
+          />
+        )}
 
-      {/* Codex & Rod Upgrade Modal */}
-      <CodexModal
-        open={activeModal === 'codex'}
-        onClose={() => setActiveModal('none')}
-        coins={hud.coins}
-        rodLevel={hud.rodLevel}
-        caughtCounts={hud.caughtCounts}
-        bestWeights={hud.bestWeights}
-        onUpgradeRod={(lvl) => engineRef.current?.upgradeRod(lvl)}
-      />
+        {/* Codex & Rod Upgrade Modal */}
+        {activeModal === 'codex' && (
+          <CodexModal
+            open
+            onClose={() => setActiveModal('none')}
+            coins={hud.coins}
+            rodLevel={hud.rodLevel}
+            caughtCounts={hud.caughtCounts}
+            bestWeights={hud.bestWeights}
+            onUpgradeRod={(lvl) => engineRef.current?.upgradeRod(lvl)}
+          />
+        )}
 
-      {/* P2P Room Modal */}
-      <P2PModal
-        open={activeModal === 'p2p'}
-        onClose={() => setActiveModal('none')}
-        user={user}
-        status={p2pStatus}
-        worldSeed={hud.worldSeed}
-        onSignIn={() => void handleSignIn()}
-        onDeviceSignIn={() => void handleDeviceSignIn()}
-        onCreateRoom={handleCreateRoom}
-        onJoinRoom={handleJoinRoom}
-        onLeaveRoom={handleLeaveRoom}
-      />
+        {/* P2P Room Modal */}
+        {activeModal === 'p2p' && (
+          <P2PModal
+            open
+            onClose={() => setActiveModal('none')}
+            user={user}
+            status={p2pStatus}
+            worldSeed={hud.worldSeed}
+            onSignIn={() => void handleSignIn()}
+            onDeviceSignIn={() => void handleDeviceSignIn()}
+            onCreateRoom={handleCreateRoom}
+            onJoinRoom={handleJoinRoom}
+            onLeaveRoom={handleLeaveRoom}
+          />
+        )}
 
-      {/* City Hub Modal */}
-      <CityModal
-        open={activeModal === 'city'}
-        initialTab={cityTab}
-        hud={hud}
-        onClose={() => setActiveModal('none')}
-        onUpgradeRod={(lvl) => engineRef.current?.upgradeRod(lvl)}
-        onBuyBoat={(lvl) => engineRef.current?.buyBoat(lvl)}
-        onBuyFood={(foodId) => engineRef.current?.buyFood(foodId)}
-        onSellFish={(speciesId, sellAll) => engineRef.current?.sellFishFromBag(speciesId, sellAll)}
-        onBuyMap={(mapId) => engineRef.current?.buyTreasureMap(mapId)}
-        onActivateMap={(mapId) => engineRef.current?.activateTreasureMap(mapId)}
-        onClaimQuest={(questId) => engineRef.current?.claimQuest(questId)}
-        onSelectPath={(pathId) => engineRef.current?.selectCultivationPath(pathId)}
-        onMeditate={() => engineRef.current?.meditateCultivation()}
-        onBreakthrough={() => engineRef.current?.breakthroughCultivation()}
-        onTravelCity={() => engineRef.current?.travelToCity()}
-        onTravelSurface={() => engineRef.current?.travelToSurface()}
-        onTravelOcean={() => engineRef.current?.travelToOcean()}
-        onTravelRadiation={(lvl) => engineRef.current?.travelToRadiationLake(lvl)}
-      />
+        {/* City Hub Modal */}
+        {activeModal === 'city' && (
+          <CityModal
+            open
+            initialTab={cityTab}
+            hud={hud}
+            onClose={() => setActiveModal('none')}
+            onUpgradeRod={(lvl) => engineRef.current?.upgradeRod(lvl)}
+            onBuyBoat={(lvl) => engineRef.current?.buyBoat(lvl)}
+            onBuyFood={(foodId) => engineRef.current?.buyFood(foodId)}
+            onSellFish={(speciesId, sellAll) => engineRef.current?.sellFishFromBag(speciesId, sellAll)}
+            onBuyMap={(mapId) => engineRef.current?.buyTreasureMap(mapId)}
+            onActivateMap={(mapId) => engineRef.current?.activateTreasureMap(mapId)}
+            onClaimQuest={(questId) => engineRef.current?.claimQuest(questId)}
+            onSelectPath={(pathId) => engineRef.current?.selectCultivationPath(pathId)}
+            onTravelCity={() => engineRef.current?.travelToCity()}
+            onTravelSurface={() => engineRef.current?.travelToSurface()}
+            onTravelOcean={() => engineRef.current?.travelToOcean()}
+          />
+        )}
 
-      {/* AI Tournament Modal */}
-      <TournamentModal
-        open={activeModal === 'tournament'}
-        hud={hud}
-        onClose={() => setActiveModal('none')}
-        onStartTournament={(tierId) => engineRef.current?.startTournament(tierId)}
-        onClaimReward={() => engineRef.current?.claimTournamentReward()}
-        onCloseTournament={() => engineRef.current?.closeTournament()}
-      />
+        {/* AI Tournament Modal */}
+        {activeModal === 'tournament' && (
+          <TournamentModal
+            open
+            hud={hud}
+            onClose={() => setActiveModal('none')}
+            onStartTournament={(tierId) => engineRef.current?.startTournament(tierId)}
+            onClaimReward={() => engineRef.current?.claimTournamentReward()}
+            onCloseTournament={() => engineRef.current?.closeTournament()}
+          />
+        )}
 
-      {/* Sanctuary Pond, Relics, Live Bait, Night Auction & Tribulation Modal */}
-      <SanctuaryModal
-        open={activeModal === 'sanctuary'}
-        initialTab={sanctuaryTab}
-        hud={hud}
-        onClose={() => setActiveModal('none')}
-        onAddFishToPond={(id) => engineRef.current?.addFishToPond(id)}
-        onRemoveFishFromPond={(uid) => engineRef.current?.removeFishFromPond(uid)}
-        onHarvestPond={() => engineRef.current?.harvestPondStones()}
-        onBreedMutants={(a, b) => engineRef.current?.breedMutants(a, b)}
-        onSellMutant={(uid) => engineRef.current?.sellMutant(uid)}
-        onEquipLiveBait={(id) => engineRef.current?.equipLiveBait(id)}
-        onClearLiveBait={() => engineRef.current?.clearLiveBait()}
-        onEnterSecretRealm={() => engineRef.current?.enterSecretRealm()}
-        onSelectPet={(petId) => engineRef.current?.selectPet(petId)}
-        onRefreshAuction={() => engineRef.current?.refreshAuction()}
-        onBidAuction={(lotId) => engineRef.current?.placeAuctionBid(lotId)}
-        onClaimAuction={(lotId) => engineRef.current?.claimAuctionLot(lotId)}
-        onStartTribulation={() => engineRef.current?.startTribulation()}
-        onCycleWeather={() => engineRef.current?.cycleWeatherNow()}
-        onStartDuel={(rivalId, stake) => engineRef.current?.startDuelWithRival(rivalId, stake)}
-      />
+        {/* Sanctuary Pond, Relics, Live Bait, Night Auction & Tribulation Modal */}
+        {activeModal === 'sanctuary' && (
+          <SanctuaryModal
+            open
+            initialTab={sanctuaryTab}
+            hud={hud}
+            onClose={() => setActiveModal('none')}
+            onAddFishToPond={(id) => engineRef.current?.addFishToPond(id)}
+            onRemoveFishFromPond={(uid) => engineRef.current?.removeFishFromPond(uid)}
+            onHarvestPond={() => engineRef.current?.harvestPondStones()}
+            onBreedMutants={(a, b) => engineRef.current?.breedMutants(a, b)}
+            onSellMutant={(uid) => engineRef.current?.sellMutant(uid)}
+            onEquipLiveBait={(id) => engineRef.current?.equipLiveBait(id)}
+            onClearLiveBait={() => engineRef.current?.clearLiveBait()}
+            onEnterSecretRealm={() => engineRef.current?.enterSecretRealm()}
+            onSelectPet={(petId) => engineRef.current?.selectPet(petId)}
+            onRefreshAuction={() => engineRef.current?.refreshAuction()}
+            onBidAuction={(lotId) => engineRef.current?.placeAuctionBid(lotId)}
+            onClaimAuction={(lotId) => engineRef.current?.claimAuctionLot(lotId)}
+            onStartTribulation={() => engineRef.current?.startTribulation()}
+            onCycleWeather={() => engineRef.current?.cycleWeatherNow()}
+            onStartDuel={(rivalId, stake) => engineRef.current?.startDuelWithRival(rivalId, stake)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

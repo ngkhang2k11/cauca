@@ -13,9 +13,9 @@ import type {
 
 export const CHUNK_SIZE = 16;
 export const TILE_PX = 16;
-export const WORLD_HALF_SIZE = 190; // Finite bounded forest world (-190..+190)
 export const POND_CELL_SIZE = 72; // Spacious macro grid -> ponds feel special!
 export const CAVE_CELL_SIZE = 88; // Cave entrance spacing across the world
+export const RAD_CELL_SIZE = 148; // Natural Radiation ecosystems scattered infinitely across the map
 export const TREE_CELL_SIZE = 5.2; // Forest canopy spacing
 
 export const SPAWN_POINT = { x: 6.5, y: 14.5 };
@@ -78,6 +78,7 @@ export class SeededWorldGenerator {
   readonly defaultFacing: 'up' | 'down' | 'left' | 'right';
   readonly signaturePondCenter: { x: number; y: number };
   readonly signatureDockSide: 'west' | 'east' | 'south' | 'north';
+  readonly cityPortalPos: { x: number; y: number };
   readonly radiationZone: { cx: number; cy: number; radius: number };
   private readonly chunkCache = new Map<string, WorldChunk>();
   private readonly pondCache = new Map<string, PondFeature | null>();
@@ -102,23 +103,69 @@ export class SeededWorldGenerator {
     if (this.signatureDockSide === 'west') {
       this.spawnPoint = { x: Math.floor(pcx - 7.1) - 0.5, y: Math.floor(pcy) + 0.5 };
       this.defaultFacing = 'right';
+      this.cityPortalPos = { x: this.spawnPoint.x - 4.0, y: this.spawnPoint.y + 3.0 };
     } else if (this.signatureDockSide === 'east') {
       this.spawnPoint = { x: Math.floor(pcx + 7.1) + 1.5, y: Math.floor(pcy) + 0.5 };
       this.defaultFacing = 'left';
+      this.cityPortalPos = { x: this.spawnPoint.x + 4.0, y: this.spawnPoint.y + 3.0 };
     } else if (this.signatureDockSide === 'north') {
       this.spawnPoint = { x: Math.floor(pcx) + 0.5, y: Math.floor(pcy - 5.5) - 0.5 };
       this.defaultFacing = 'down';
+      this.cityPortalPos = { x: this.spawnPoint.x - 4.0, y: this.spawnPoint.y - 3.5 };
     } else {
       this.spawnPoint = { x: Math.floor(pcx) + 0.5, y: Math.floor(pcy + 5.5) + 1.5 };
       this.defaultFacing = 'up';
+      this.cityPortalPos = { x: this.spawnPoint.x - 4.0, y: this.spawnPoint.y + 3.5 };
     }
 
-    // Natural surface Radiation biome zone placed deterministically per seed (no level gate!)
+    // Guaranteed starter natural Radiation ecosystem near spawn so players can discover one early
     const radAngle = hash2D(41, 13, this.seedInt + 991) * Math.PI * 2;
     const radDist = 86 + hash2D(19, 53, this.seedInt + 997) * 28;
-    const radCx = Math.max(-WORLD_HALF_SIZE + 44, Math.min(WORLD_HALF_SIZE - 44, Math.round(pcx + Math.cos(radAngle) * radDist)));
-    const radCy = Math.max(-WORLD_HALF_SIZE + 44, Math.min(WORLD_HALF_SIZE - 44, Math.round(pcy + Math.sin(radAngle) * radDist)));
+    const radCx = Math.round(pcx + Math.cos(radAngle) * radDist);
+    const radCy = Math.round(pcy + Math.sin(radAngle) * radDist);
     this.radiationZone = { cx: radCx, cy: radCy, radius: 34 };
+  }
+
+  private getRadiationZoneForCell(cellX: number, cellY: number): { cx: number; cy: number; radius: number; intensity: number } | null {
+    if (cellX === 0 && cellY === 0) return null; // starter zone handled explicitly
+    const chance = hash2D(cellX * 13 + 7, cellY * 17 - 11, this.seedInt + 1601);
+    if (chance > 0.44) return null;
+    const cx = cellX * RAD_CELL_SIZE + 44 + hash2D(cellX + 5, cellY - 9, this.seedInt + 1607) * (RAD_CELL_SIZE - 88);
+    const cy = cellY * RAD_CELL_SIZE + 44 + hash2D(cellX - 7, cellY + 11, this.seedInt + 1613) * (RAD_CELL_SIZE - 88);
+    // Keep clear of starting clearing
+    if (Math.hypot(cx - this.signaturePondCenter.x, cy - this.signaturePondCenter.y) < 62) return null;
+    const radius = 28 + hash2D(cellX + 23, cellY + 31, this.seedInt + 1619) * 12;
+    const distFromOrigin = Math.hypot(cx - this.signaturePondCenter.x, cy - this.signaturePondCenter.y);
+    const distScale = Math.min(82, Math.floor(distFromOrigin / 14));
+    const intensity = Math.max(1, Math.min(100, 3 + distScale + Math.floor(hash2D(cellX + 41, cellY - 3, this.seedInt + 1621) * 16)));
+    return { cx, cy, radius, intensity };
+  }
+
+  private getClosestRadiationZone(wx: number, wy: number): { cx: number; cy: number; radius: number; intensity: number; dist: number } | null {
+    const startDist = Math.hypot(wx - this.radiationZone.cx, wy - this.radiationZone.cy);
+    let best: { cx: number; cy: number; radius: number; intensity: number; dist: number } | null =
+      startDist < this.radiationZone.radius + 2
+        ? { ...this.radiationZone, intensity: 1 + Math.floor(hash2D(Math.round(this.radiationZone.cx), Math.round(this.radiationZone.cy), this.seedInt + 1627) * 5), dist: startDist }
+        : null;
+
+    const ccx = Math.floor(wx / RAD_CELL_SIZE);
+    const ccy = Math.floor(wy / RAD_CELL_SIZE);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const z = this.getRadiationZoneForCell(ccx + dx, ccy + dy);
+        if (!z) continue;
+        const d = Math.hypot(wx - z.cx, wy - z.cy);
+        if (d < z.radius + 2 && (!best || d < best.dist)) {
+          best = { ...z, dist: d };
+        }
+      }
+    }
+    return best;
+  }
+
+  getRadiationIntensityAt(wx: number, wy: number): number {
+    const z = this.getClosestRadiationZone(wx, wy);
+    return z ? z.intensity : 1;
   }
 
   getCaveEntranceAtCell(cellX: number, cellY: number): CaveEntranceInfo | null {
@@ -176,9 +223,9 @@ export class SeededWorldGenerator {
   }
 
   getBiomeAt(wx: number, wy: number): BiomeKind {
-    // Natural surface Radiation zone!
-    const radDist = Math.hypot(wx - this.radiationZone.cx, wy - this.radiationZone.cy);
-    if (radDist < this.radiationZone.radius) {
+    // Natural surface Radiation Ecosystems distributed infinitely across the world!
+    const radZone = this.getClosestRadiationZone(wx, wy);
+    if (radZone && radZone.dist < radZone.radius) {
       return 'radiation';
     }
 
@@ -372,53 +419,41 @@ export class SeededWorldGenerator {
     const wx = tx + 0.5;
     const wy = ty + 0.5;
 
-    // Finite forest boundary wall!
-    if (Math.abs(tx) >= WORLD_HALF_SIZE || Math.abs(ty) >= WORLD_HALF_SIZE) {
-      return {
-        kind: 'world_border',
-        biome: 'pine_highland',
-        elevation: 1,
-        moisture: 0,
-        flowX: 0,
-        flowY: 0,
-        pond: null,
-        pondDist: 99,
-      };
-    }
-
     const biome = this.getBiomeAt(wx, wy);
     const elevation = fbm2D(wx * 0.03, wy * 0.03, this.seedInt + 11, 3);
     const moisture = fbm2D(wx * 0.025 + 100, wy * 0.025 - 60, this.seedInt + 29, 3);
 
-    // Natural glowing Radiation Lake inside the surface radiation zone (no level gate!)
-    const radDist = Math.hypot(wx - this.radiationZone.cx, wy - this.radiationZone.cy);
-    if (biome === 'radiation' && radDist < 17.5) {
-      const wobble = 1 + 0.14 * Math.sin(Math.atan2(wy - this.radiationZone.cy, wx - this.radiationZone.cx) * 3 + 0.7);
-      const nr = radDist / (14.5 * wobble);
-      if (nr < 1.0) {
-        const kind: TileKind =
-          nr < 0.36 ? 'rad_water_core' : nr < 0.7 ? 'rad_water_high' : 'rad_water_low';
+    // Natural glowing Radiation Lake inside any surface Radiation Ecosystem (infinite map, no level gate!)
+    if (biome === 'radiation') {
+      const radZone = this.getClosestRadiationZone(wx, wy);
+      if (radZone && radZone.dist < 17.5) {
+        const wobble = 1 + 0.14 * Math.sin(Math.atan2(wy - radZone.cy, wx - radZone.cx) * 3 + 0.7);
+        const nr = radZone.dist / (14.5 * wobble);
+        if (nr < 1.0) {
+          const kind: TileKind =
+            nr < 0.36 ? 'rad_water_core' : nr < 0.7 ? 'rad_water_high' : 'rad_water_low';
+          return {
+            kind,
+            biome: 'radiation',
+            elevation: 0.2,
+            moisture: 1,
+            flowX: 0,
+            flowY: 0,
+            pond: null,
+            pondDist: nr,
+          };
+        }
         return {
-          kind,
+          kind: hash2D(tx, ty, this.seedInt + 811) > 0.45 ? 'rad_ash' : 'rad_soil',
           biome: 'radiation',
-          elevation: 0.2,
-          moisture: 1,
+          elevation: 0.45,
+          moisture: 0.4,
           flowX: 0,
           flowY: 0,
           pond: null,
           pondDist: nr,
         };
       }
-      return {
-        kind: hash2D(tx, ty, this.seedInt + 811) > 0.45 ? 'rad_ash' : 'rad_soil',
-        biome: 'radiation',
-        elevation: 0.45,
-        moisture: 0.4,
-        flowX: 0,
-        flowY: 0,
-        pond: null,
-        pondDist: nr,
-      };
     }
 
     const nearbyPonds = this.getNearbyPonds(wx, wy);
@@ -555,7 +590,8 @@ export class SeededWorldGenerator {
   private isSpawnSafeArea(wx: number, wy: number): boolean {
     return (
       Math.hypot(wx - this.spawnPoint.x, wy - this.spawnPoint.y) < 4.0 ||
-      Math.hypot(wx - this.signaturePondCenter.x, wy - this.signaturePondCenter.y) < 8.5
+      Math.hypot(wx - this.signaturePondCenter.x, wy - this.signaturePondCenter.y) < 8.5 ||
+      Math.hypot(wx - this.cityPortalPos.x, wy - this.cityPortalPos.y) < 3.0
     );
   }
 
@@ -697,13 +733,15 @@ export class SeededWorldGenerator {
   }
 
   private getSignatureTrees(): TreeCandidate[] {
+    const ox = this.signaturePondCenter.x - 15.5;
+    const oy = this.signaturePondCenter.y - 14.5;
     return [
-      { x: 14.0, y: 7.2, kind: 'ancient_banyan', canopyRadius: 6.8, solidRadius: 0.44, scale: 2.15, variant: 0, swayOffset: 0.4 },
-      { x: 23.0, y: 9.6, kind: 'willow', canopyRadius: 5.5, solidRadius: 0.4, scale: 1.68, variant: 1, swayOffset: 1.7 },
-      { x: 24.0, y: 17.8, kind: 'ancient_oak', canopyRadius: 6.0, solidRadius: 0.42, scale: 1.88, variant: 2, swayOffset: 2.5 },
-      { x: 16.5, y: 22.2, kind: 'willow', canopyRadius: 5.2, solidRadius: 0.4, scale: 1.54, variant: 0, swayOffset: 3.2 },
-      { x: 10.2, y: 20.8, kind: 'ancient_oak', canopyRadius: 5.4, solidRadius: 0.4, scale: 1.65, variant: 1, swayOffset: 4.1 },
-      { x: 8.2, y: 8.0, kind: 'ancient_banyan', canopyRadius: 5.8, solidRadius: 0.42, scale: 1.82, variant: 0, swayOffset: 5.0 },
+      { x: 14.0 + ox, y: 7.2 + oy, kind: 'ancient_banyan', canopyRadius: 6.8, solidRadius: 0.44, scale: 2.15, variant: 0, swayOffset: 0.4 },
+      { x: 23.0 + ox, y: 9.6 + oy, kind: 'willow', canopyRadius: 5.5, solidRadius: 0.4, scale: 1.68, variant: 1, swayOffset: 1.7 },
+      { x: 24.0 + ox, y: 17.8 + oy, kind: 'ancient_oak', canopyRadius: 6.0, solidRadius: 0.42, scale: 1.88, variant: 2, swayOffset: 2.5 },
+      { x: 16.5 + ox, y: 22.2 + oy, kind: 'willow', canopyRadius: 5.2, solidRadius: 0.4, scale: 1.54, variant: 0, swayOffset: 3.2 },
+      { x: 10.2 + ox, y: 20.8 + oy, kind: 'ancient_oak', canopyRadius: 5.4, solidRadius: 0.4, scale: 1.65, variant: 1, swayOffset: 4.1 },
+      { x: 8.2 + ox, y: 8.0 + oy, kind: 'ancient_banyan', canopyRadius: 5.8, solidRadius: 0.42, scale: 1.82, variant: 0, swayOffset: 5.0 },
     ];
   }
 
@@ -723,7 +761,8 @@ export class SeededWorldGenerator {
       for (let tcx = minTCX; tcx <= maxTCX; tcx++) {
         const cand = this.getTreeCandidateForCell(tcx, tcy);
         if (!cand) continue;
-        if (Math.hypot(cand.x - 15.5, cand.y - 14.5) < 12.0) continue;
+        if (Math.hypot(cand.x - this.signaturePondCenter.x, cand.y - this.signaturePondCenter.y) < 12.0) continue;
+        if (Math.hypot(cand.x - this.cityPortalPos.x, cand.y - this.cityPortalPos.y) < 3.6) continue;
         trees.push(cand);
       }
     }
@@ -879,23 +918,45 @@ export class SeededWorldGenerator {
       }
     }
 
-    if (cx === 0 && cy === 0) {
+    const cMinX = cx * CHUNK_SIZE;
+    const cMaxX = (cx + 1) * CHUNK_SIZE;
+    const cMinY = cy * CHUNK_SIZE;
+    const cMaxY = (cy + 1) * CHUNK_SIZE;
+
+    const lanternPos =
+      this.signatureDockSide === 'west'
+        ? { x: this.spawnPoint.x + 0.9, y: this.spawnPoint.y - 1.6 }
+        : this.signatureDockSide === 'east'
+        ? { x: this.spawnPoint.x - 0.9, y: this.spawnPoint.y - 1.6 }
+        : this.signatureDockSide === 'north'
+        ? { x: this.spawnPoint.x + 1.4, y: this.spawnPoint.y + 0.9 }
+        : { x: this.spawnPoint.x + 1.4, y: this.spawnPoint.y - 0.9 };
+
+    if (lanternPos.x >= cMinX && lanternPos.x < cMaxX && lanternPos.y >= cMinY && lanternPos.y < cMaxY) {
       props.push({
         id: 'lantern_dock',
         kind: 'lantern',
-        x: 7.4,
-        y: 12.9,
+        x: lanternPos.x,
+        y: lanternPos.y,
         scale: 1,
         variant: 0,
         canopyRadius: 0,
-        solidRadius: 0, // effortless dock entry
+        solidRadius: 0,
         swayOffset: 0,
       });
+    }
+
+    if (
+      this.cityPortalPos.x >= cMinX &&
+      this.cityPortalPos.x < cMaxX &&
+      this.cityPortalPos.y >= cMinY &&
+      this.cityPortalPos.y < cMaxY
+    ) {
       props.push({
         id: 'city_portal_spawn',
         kind: 'city_arch',
-        x: 2.5,
-        y: 17.5,
+        x: this.cityPortalPos.x,
+        y: this.cityPortalPos.y,
         scale: 1.05,
         variant: 0,
         canopyRadius: 0,
@@ -905,11 +966,6 @@ export class SeededWorldGenerator {
         label: 'Thành Phố Ngư Hải',
       });
     }
-
-    const cMinX = cx * CHUNK_SIZE;
-    const cMaxX = (cx + 1) * CHUNK_SIZE;
-    const cMinY = cy * CHUNK_SIZE;
-    const cMaxY = (cy + 1) * CHUNK_SIZE;
 
     // Place cave entrances inside this chunk if any
     const chunkCaves = this.getNearbyCaveEntrances((cMinX + cMaxX) / 2, (cMinY + cMaxY) / 2);
@@ -1025,15 +1081,15 @@ export class SeededWorldGenerator {
 
   getZoneLabelAt(wx: number, wy: number): string {
     const tile = this.getTileAt(Math.floor(wx), Math.floor(wy));
-    if (tile.kind === 'world_border') return 'Vách đá biên giới';
-    if (isRadiationWaterTile(tile.kind)) return 'Hồ Phóng Xạ Tự Nhiên';
+    if (isRadiationWaterTile(tile.kind)) {
+      return `Hồ Phóng Xạ Tự Nhiên (Cấp ${this.getRadiationIntensityAt(wx, wy)})`;
+    }
     if (tile.kind === 'dock') return 'Bến gỗ ven hồ';
     if (tile.shade >= 0.45) return 'Mật khu dưới tán cây';
     return BIOME_LABELS[tile.biome];
   }
 
   isWalkable(wx: number, wy: number, radius = 0.24): boolean {
-    if (Math.abs(wx) >= WORLD_HALF_SIZE - 0.5 || Math.abs(wy) >= WORLD_HALF_SIZE - 0.5) return false;
     const samples = [
       [wx - radius, wy - radius],
       [wx + radius, wy - radius],
@@ -1042,7 +1098,7 @@ export class SeededWorldGenerator {
     ];
     for (const [sx, sy] of samples) {
       const tile = this.getTileAt(Math.floor(sx), Math.floor(sy));
-      if (isWaterTile(tile.kind) || tile.kind === 'world_border') return false;
+      if (isWaterTile(tile.kind)) return false;
     }
 
     const minCX = Math.floor((wx - 1.0) / CHUNK_SIZE);
@@ -1424,7 +1480,7 @@ export class CaveWorldGenerator {
 
 export interface CityInteractiveSpot {
   id: string;
-  kind: 'exit_city' | 'open_shop' | 'open_inn' | 'open_market' | 'open_arena' | 'open_pavilion' | 'enter_rad';
+  kind: 'exit_city' | 'open_shop' | 'open_inn' | 'open_market' | 'open_arena' | 'open_pavilion';
   x: number;
   y: number;
   label: string;
@@ -1446,7 +1502,6 @@ export class CityWorldGenerator {
     { id: 'spot_market', kind: 'open_market', x: -4.5, y: 8.2, label: 'Chợ, Nhiệm Vụ & Bản Đồ' },
     { id: 'spot_pavilion', kind: 'open_pavilion', x: 3.5, y: 8.2, label: 'Võ Đường Công Pháp' },
     { id: 'spot_arena', kind: 'open_arena', x: 9.5, y: -3.2, label: 'Đấu Trường Câu Cá AI' },
-    { id: 'spot_rad', kind: 'enter_rad', x: 9.5, y: 8.2, label: 'Hồ Phóng Xạ (1–100)' },
   ];
   private readonly chunkCache = new Map<string, WorldChunk>();
 
@@ -1519,8 +1574,6 @@ export class CityWorldGenerator {
       { id: 'c_arena', kind: 'city_arena', x: 9.5, y: -4.5, scale: 1.28, variant: 0, canopyRadius: 0, solidRadius: 0.9, swayOffset: 0, portalTarget: 'arena', label: 'Đấu Trường Câu Cá AI' },
       { id: 'c_market', kind: 'city_market', x: -4.5, y: 6.8, scale: 1.25, variant: 0, canopyRadius: 0, solidRadius: 0.9, swayOffset: 0, portalTarget: 'market', label: 'Chợ, Nhiệm Vụ & Bản Đồ' },
       { id: 'c_pavilion', kind: 'city_pavilion', x: 3.5, y: 6.8, scale: 1.25, variant: 0, canopyRadius: 0, solidRadius: 0.9, swayOffset: 0, portalTarget: 'pavilion', label: 'Võ Đường Công Pháp' },
-      { id: 'c_rad_sign', kind: 'rad_sign', x: 9.5, y: 8.2, scale: 1.2, variant: 0, canopyRadius: 0, solidRadius: 0, swayOffset: 0, portalTarget: 'radiation', label: 'Hồ Phóng Xạ (1–100)' },
-      { id: 'c_rad_crystal', kind: 'rad_crystal', x: 10.6, y: 8.4, scale: 1.1, variant: 0, canopyRadius: 0, solidRadius: 0, swayOffset: 0 },
       { id: 'c_l1', kind: 'lantern', x: -1.5, y: 0.5, scale: 1, variant: 0, canopyRadius: 0, solidRadius: 0, swayOffset: 0 },
       { id: 'c_l2', kind: 'lantern', x: 1.5, y: 0.5, scale: 1, variant: 0, canopyRadius: 0, solidRadius: 0, swayOffset: 0 },
       { id: 'c_l3', kind: 'lantern', x: 15.2, y: 0.6, scale: 1, variant: 0, canopyRadius: 0, solidRadius: 0, swayOffset: 0 },

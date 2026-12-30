@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Check, X } from 'lucide-react';
-import { formatBigNumber } from '../game/cultivation';
+import { formatBigNumber, formatWeightVi } from '../game/cultivation';
 import { BIOME_LABELS, FISH_SPECIES, HABITAT_LABELS, ROD_TIERS } from '../game/fishCatalog';
 import type { BiomeKind, FishRarity } from '../game/types';
 import { FishPixelIcon } from './FishIcon';
@@ -21,6 +21,9 @@ const BIOME_KEYS: BiomeKind[] = [
   'pine_highland',
   'autumn_maple',
   'willow_wetland',
+  'grassland',
+  'highland',
+  'sakura_valley',
   'cave',
   'ocean',
   'radiation',
@@ -163,7 +166,7 @@ export function CodexModal({
                         {biomeHint}
                       </p>
                       <p className="mt-1 font-mono text-[11px] text-[#3d5a47] tabular-nums">
-                        {caught ? `Đã câu: ${count} · Kỷ lục: ${best.toFixed(2)} kg` : 'Thử thả câu ở vùng nước phù hợp'}
+                        {caught ? `Đã câu: ${count} · Kỷ lục: ${formatWeightVi(best)}` : 'Thử thả câu ở vùng nước phù hợp'}
                       </p>
                     </div>
                   </div>

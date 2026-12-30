@@ -1,6 +1,6 @@
 import { BookOpen, Building2, Pause, Save, Sparkles, Trophy, Users, Volume2, VolumeX } from 'lucide-react';
 import { getTreasureMapById } from '../game/citySystems';
-import { formatBigNumber } from '../game/cultivation';
+import { formatBigNumber, formatWeightVi } from '../game/cultivation';
 import { BIOME_LABELS, HABITAT_LABELS, getRodTier } from '../game/fishCatalog';
 import type { HudSnapshot, P2PStatusInfo } from '../game/types';
 import { FishPixelIcon } from './FishIcon';
@@ -23,6 +23,10 @@ interface GameHudProps {
   onTogglePause: () => void;
   onDismissCatch: () => void;
   onInteractPortal: () => void;
+  onInvitePeerClash: () => void;
+  onAcceptPeerClash: () => void;
+  onDeclinePeerClash: () => void;
+  onCancelPeerClash: () => void;
 }
 
 function formatClock(timeOfDay: number): string {
@@ -51,6 +55,10 @@ export function GameHud({
   onTogglePause,
   onDismissCatch,
   onInteractPortal,
+  onInvitePeerClash,
+  onAcceptPeerClash,
+  onDeclinePeerClash,
+  onCancelPeerClash,
 }: GameHudProps) {
   const rod = getRodTier(hud.rodLevel);
   const activeMap = getTreasureMapById(hud.rpg.activeMapId);
@@ -75,8 +83,6 @@ export function GameHud({
       ? 'Mở Đấu Trường AI [F]'
       : hud.nearPortal.kind === 'open_pavilion'
       ? 'Vào Võ Đường Công Pháp [F]'
-      : hud.nearPortal.kind === 'enter_rad'
-      ? 'Cổng Hồ Phóng Xạ [F]'
       : hud.nearPortal.label
     : '';
 
@@ -117,12 +123,53 @@ export function GameHud({
             <span className="text-[#9e917c]" aria-hidden="true">·</span>
             <span className="font-sans text-[11px] font-medium text-[#5c4f3d]">{rod.name}</span>
           </div>
+          {/* Survival Bars: HP (Máu), Food (Thức ăn), Stamina (TL) */}
+          <div className="mt-1.5 grid grid-cols-3 gap-1.5 border-t border-[#d8cbb5] pt-1.5">
+            <div className="min-w-[66px]">
+              <div className="flex items-center justify-between font-mono text-[9px] font-bold text-[#8a2320] tabular-nums">
+                <span>Máu</span>
+                <span>{Math.round(hud.rpg.hp)}</span>
+              </div>
+              <div className="mt-0.5 h-2 w-full overflow-hidden rounded-sm border border-[#4a2624] bg-[#e2d4d2]">
+                <div
+                  className={`h-full transition-[width] duration-150 ${
+                    hud.rpg.hp / Math.max(1, hud.rpg.maxHp) < 0.3 ? 'animate-pulse bg-[#dc2626]' : 'bg-[#c0392b]'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(0, Math.round((hud.rpg.hp / Math.max(1, hud.rpg.maxHp)) * 100)))}%` }}
+                />
+              </div>
+            </div>
+            <div className="min-w-[66px]">
+              <div className="flex items-center justify-between font-mono text-[9px] font-bold text-[#8c5210] tabular-nums">
+                <span>Thức ăn</span>
+                <span>{Math.round(hud.rpg.food)}</span>
+              </div>
+              <div className="mt-0.5 h-2 w-full overflow-hidden rounded-sm border border-[#4f391b] bg-[#e6dccb]">
+                <div
+                  className={`h-full transition-[width] duration-150 ${
+                    hud.rpg.food / Math.max(1, hud.rpg.maxFood) < 0.2 ? 'animate-pulse bg-[#ea580c]' : 'bg-[#d97706]'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(0, Math.round((hud.rpg.food / Math.max(1, hud.rpg.maxFood)) * 100)))}%` }}
+                />
+              </div>
+            </div>
+            <div className="min-w-[66px]">
+              <div className="flex items-center justify-between font-mono text-[9px] font-bold text-[#1f563e] tabular-nums">
+                <span>Thể lực</span>
+                <span>{Math.round(hud.rpg.stamina)}</span>
+              </div>
+              <div className="mt-0.5 h-2 w-full overflow-hidden rounded-sm border border-[#243d30] bg-[#d3e0d8]">
+                <div
+                  className="h-full bg-[#2d6a4f] transition-[width] duration-150"
+                  style={{ width: `${Math.min(100, Math.max(0, Math.round((hud.rpg.stamina / Math.max(1, hud.rpg.maxStamina)) * 100)))}%` }}
+                />
+              </div>
+            </div>
+          </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 border-t border-[#e2d8c5] pt-1 font-mono text-[10px] font-semibold text-[#47533f] tabular-nums">
             <span className="text-[#6b3d8f]">{hud.realmLabel}</span>
             <span className="text-[#9e917c]" aria-hidden="true">·</span>
             <span>Lực {hud.playerPowerDisplay}</span>
-            <span className="text-[#9e917c]" aria-hidden="true">·</span>
-            <span>TL {Math.round(hud.rpg.stamina)}/{hud.rpg.maxStamina}</span>
             {hud.weather !== 'clear' && (
               <>
                 <span className="text-[#9e917c]" aria-hidden="true">·</span>
@@ -372,7 +419,7 @@ export function GameHud({
             {hud.activeRaidInfo && (hud.activeRaidInfo.isRaidBoss || hud.activeRaidInfo.activeAnglers > 1) && (
               <div className="mt-2 rounded border border-[#a33b2e] bg-[#361614] px-2.5 py-2 text-[10px] text-[#ffe9b5]">
                 <div className="flex items-center justify-between font-bold">
-                  <span>{hud.activeRaidInfo.isRaidBoss ? `CÁ VẠN CÂN · ~${hud.activeRaidInfo.estWeightKg.toLocaleString('vi-VN')} kg` : 'HỢP SỨC KÉO CÁ'}</span>
+                  <span>{hud.activeRaidInfo.isRaidBoss ? `CÁ VẠN CÂN · ~${formatWeightVi(hud.activeRaidInfo.estWeightKg)}` : 'HỢP SỨC KÉO CÁ'}</span>
                   <span className="font-mono text-[#ffdf7e]">
                     {hud.activeRaidInfo.activeAnglers}/{hud.activeRaidInfo.minAnglersRequired} người
                   </span>
@@ -439,7 +486,7 @@ export function GameHud({
                 {hud.lastCatch.species.name}
               </h3>
               <div className="mt-0.5 font-mono text-xs text-[#43392e] tabular-nums">
-                {hud.lastCatch.weightKg.toFixed(2)} kg · {hud.lastCatch.lengthCm} cm · +{formatBigNumber(hud.lastCatch.coinsEarned)} xu
+                {formatWeightVi(hud.lastCatch.weightKg)} · {hud.lastCatch.lengthCm} cm · +{formatBigNumber(hud.lastCatch.coinsEarned)} xu
               </div>
               <div className="mt-0.5 font-mono text-[11px] text-[#5a3b82] tabular-nums">
                 +{formatBigNumber(hud.lastCatch.xpEarned)} Tu Vi
@@ -454,6 +501,101 @@ export function GameHud({
               Tiếp
             </button>
           </div>
+        )}
+
+        {/* Incoming P2P Rod Tug-of-War Invite */}
+        {hud.pendingClashInvite && !hud.activeClash && (
+          <div className="pointer-events-auto wood-panel flex w-full max-w-sm items-center justify-between gap-2.5 rounded-md border-[#d99b26] px-3.5 py-2.5">
+            <div className="min-w-0 text-xs font-bold text-[#21261e]">
+              {hud.pendingClashInvite.peerName} thách Đấu Cần!
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onAcceptPeerClash}
+                className="amber-btn rounded px-2.5 py-1 text-[11px] font-bold"
+              >
+                Nhận
+              </button>
+              <button
+                type="button"
+                onClick={onDeclinePeerClash}
+                className="hud-btn rounded px-2.5 py-1 text-[11px] font-semibold"
+              >
+                Bỏ qua
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active P2P Rod Tug-of-War Clash Bar */}
+        {hud.fishingPhase === 'rod_clash' && hud.activeClash && (
+          <div className="pointer-events-auto wood-panel w-full max-w-md rounded-md border-[#d99b26] p-3.5">
+            <div className="flex items-center justify-between text-xs font-bold text-[#21261e]">
+              <span className="text-[#1f6a46]">Bạn ({hud.activeClash.localPullDisplay})</span>
+              <span className="font-mono text-[11px] text-[#9e6514]">ĐẤU CẦN</span>
+              <span className="text-[#a33b2e]">
+                {hud.activeClash.opponentName} ({hud.activeClash.opponentPullDisplay})
+              </span>
+            </div>
+            <div className="relative mt-2 h-4 w-full overflow-hidden rounded border-2 border-[#3c2f23] bg-[#d8cebb]">
+              <div
+                className="absolute inset-y-0 left-0 bg-[#2d6a4f] transition-[width] duration-75"
+                style={{ width: `${100 - hud.activeClash.progressPct}%` }}
+              />
+              <div
+                className="absolute inset-y-0 right-0 bg-[#c0423e] transition-[width] duration-75"
+                style={{ width: `${hud.activeClash.progressPct}%` }}
+              />
+              <div
+                className="absolute inset-y-0 w-1.5 -translate-x-1/2 bg-[#ffdf7e] shadow"
+                style={{ left: `${hud.activeClash.progressPct}%` }}
+              />
+              <div className="pointer-events-none absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-[#21261e]/40" />
+            </div>
+            <div className="mt-1.5 flex items-center justify-between text-[11px] font-medium text-[#4a3f32]">
+              <span>
+                {hud.activeClash.isBeingDragged
+                  ? 'Đang bị kéo lết! Nhấn Space + lùi chân!'
+                  : 'Giữ/nhấn Space & đi lùi để kéo mạnh hơn!'}
+              </span>
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onCancelPeerClash();
+                }}
+                className="hud-btn rounded px-2 py-0.5 text-[10px] font-semibold"
+              >
+                Thu dây
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Drag indicator while fighting a heavy fish */}
+        {hud.fishingPhase === 'reeling' && hud.isBeingDragged && (
+          <div className="rounded border border-[#a33b2e] bg-[#361614] px-3 py-1 text-[11px] font-bold text-[#ffdf7e]">
+            Cá kéo bạn xê dịch! Giữ WASD lùi lại để trụ chân!
+          </div>
+        )}
+
+        {/* Challenge Connected P2P Friend */}
+        {hud.fishingPhase === 'idle' && hud.nearPeer && !hud.activeClash && !hud.pendingClashInvite && (
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onInvitePeerClash();
+            }}
+            className="pointer-events-auto amber-btn rounded px-4 py-1.5 text-xs font-bold shadow-md"
+          >
+            {hud.nearPeer.sameLayer
+              ? `Thách đấu cần ${hud.nearPeer.name}`
+              : `${hud.nearPeer.name} đang ở ${hud.nearPeer.layerLabel}`}
+          </button>
         )}
 
         {hud.fishingPhase === 'idle' && hud.nearAiRival && !hud.activeDuel && (
@@ -507,7 +649,7 @@ export function GameHud({
 
         {hud.fishingPhase === 'waiting' && (
           <div className="hud-plate rounded px-4 py-1.5 text-xs font-medium text-[#21261e]">
-            Đang chờ cá cắn câu... nhấn Space / Chuột để thu dây
+            Đang chờ cá cắn câu · Có thể di chuyển (WASD) · Space thu dây
           </div>
         )}
 

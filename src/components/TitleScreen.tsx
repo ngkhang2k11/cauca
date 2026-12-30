@@ -115,7 +115,6 @@ export function TitleScreen({
               <input
                 id="world-seed-input"
                 type="text"
-                maxLength={20}
                 value={seed}
                 onChange={(e) => onSeedChange(e.target.value)}
                 placeholder="SUOI-7K4M"

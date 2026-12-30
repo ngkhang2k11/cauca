@@ -3,21 +3,28 @@ import type { User } from 'firebase/auth';
 import type { CityTab } from './components/CityModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GameHud } from './components/GameHud';
+import { MiniMap } from './components/MiniMap';
+import { MobileControls } from './components/MobileControls';
 import type { SanctuaryTab } from './components/SanctuaryModal';
 import { TitleScreen } from './components/TitleScreen';
 
+const CampfireModal = lazy(() => import('./components/CampfireModal').then((m) => ({ default: m.CampfireModal })));
 const CityModal = lazy(() => import('./components/CityModal').then((m) => ({ default: m.CityModal })));
 const CodexModal = lazy(() => import('./components/CodexModal').then((m) => ({ default: m.CodexModal })));
+const LeaderboardModal = lazy(() => import('./components/LeaderboardModal').then((m) => ({ default: m.LeaderboardModal })));
 const P2PModal = lazy(() => import('./components/P2PModal').then((m) => ({ default: m.P2PModal })));
+const P2PTradeModal = lazy(() => import('./components/P2PTradeModal').then((m) => ({ default: m.P2PTradeModal })));
 const SanctuaryModal = lazy(() => import('./components/SanctuaryModal').then((m) => ({ default: m.SanctuaryModal })));
 const SaveSlotsModal = lazy(() => import('./components/SaveSlotsModal').then((m) => ({ default: m.SaveSlotsModal })));
 const TournamentModal = lazy(() => import('./components/TournamentModal').then((m) => ({ default: m.TournamentModal })));
+import { deleteBookmark, loadBookmarks, saveBookmark } from './game/bookmarks';
 import { createInitialRpgState } from './game/citySystems';
 import { formatBigNumber } from './game/cultivation';
 import { FishingWorldEngine } from './game/engine';
 import { generateRandomSeed, sanitizeSeed } from './game/rng';
-import type { HudSnapshot, P2PStatusInfo, SaveSlotData } from './game/types';
+import type { HudSnapshot, P2PStatusInfo, SaveSlotData, SeedBookmark } from './game/types';
 import { getAccountLabel, linkDeviceToGoogle, signInWithDevice, signInWithGoogle, signOutUser, subscribeAuth } from './services/firebase';
+import { submitLeaderboardRecord } from './services/leaderboard';
 import { P2PSessionManager } from './services/p2p';
 import {
   SAVE_SLOT_IDS,
@@ -89,6 +96,9 @@ const INITIAL_HUD: HudSnapshot = {
   isBeingDragged: false,
   nearPeer: null,
   pendingClashInvite: null,
+  campfire: null,
+  aiMastersSummary: [],
+  activeTrade: null,
 };
 
 function FishingGameApp() {
@@ -110,11 +120,18 @@ function FishingGameApp() {
   );
   const [busySlot, setBusySlot] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<
-    'none' | 'saves' | 'codex' | 'p2p' | 'city' | 'tournament' | 'sanctuary'
+    'none' | 'saves' | 'codex' | 'p2p' | 'city' | 'tournament' | 'sanctuary' | 'campfire' | 'leaderboard' | 'trade'
   >('none');
   const [cityTab, setCityTab] = useState<CityTab>('shop');
   const [sanctuaryTab, setSanctuaryTab] = useState<SanctuaryTab>('pond');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [bookmarks, setBookmarks] = useState<SeedBookmark[]>(() => loadBookmarks(initialSeed));
+  const [showTouchControls, setShowTouchControls] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(pointer: coarse)').matches;
+  });
+  const userRef = useRef<User | null>(null);
+  userRef.current = user;
 
   const [p2pStatus, setP2pStatus] = useState<P2PStatusInfo>({
     mode: 'offline',
@@ -186,6 +203,20 @@ function FishingGameApp() {
         setSanctuaryTab(tab);
         setActiveModal('sanctuary');
       },
+      onOpenCampfire: () => setActiveModal('campfire'),
+      onCatchRecord: (record, seed, realmLabel, realmIndex) => {
+        const u = userRef.current;
+        if (!u) return;
+        void submitLeaderboardRecord({
+          displayName: getAccountLabel(u),
+          record,
+          worldSeed: seed,
+          realmLabel,
+          realmIndex,
+        }).catch(() => {
+          // Silently ignore network/quota errors to keep gameplay uninterrupted
+        });
+      },
     });
     engineRef.current = engine;
 
@@ -215,6 +246,20 @@ function FishingGameApp() {
       }
     });
   }, []);
+
+  // Refresh per-seed bookmarks whenever seed changes
+  useEffect(() => {
+    setBookmarks(loadBookmarks(hud.worldSeed));
+  }, [hud.worldSeed]);
+
+  // Auto-open P2P Trade Modal when a peer initiates or accepts a trade
+  useEffect(() => {
+    if (hud.activeTrade?.active && activeModal !== 'trade') {
+      setActiveModal('trade');
+    } else if (!hud.activeTrade && activeModal === 'trade') {
+      setActiveModal('none');
+    }
+  }, [hud.activeTrade, activeModal]);
 
   const handleSignIn = async () => {
     setAuthNotice(null);
@@ -402,6 +447,30 @@ function FishingGameApp() {
         <GameHud
           hud={hud}
           p2pStatus={p2pStatus}
+          showTouchControls={showTouchControls}
+          miniMapSlot={
+            <MiniMap
+              hud={hud}
+              bookmarks={bookmarks}
+              sampleTerrain={engineRef.current?.sampleMiniMapTerrain}
+              onPinCurrent={(label) => {
+                const updated = saveBookmark({
+                  id: `bm_${Date.now().toString(36)}`,
+                  seed: hud.worldSeed,
+                  label,
+                  x: hud.playerX,
+                  y: hud.playerY,
+                  layer: hud.worldLayer,
+                  biomeLabel: hud.biomeLabel,
+                  createdAtMs: Date.now(),
+                });
+                setBookmarks(updated);
+              }}
+              onDeleteBookmark={(id) => {
+                setBookmarks(deleteBookmark(hud.worldSeed, id));
+              }}
+            />
+          }
           onOpenSaves={() => setActiveModal('saves')}
           onOpenCodex={() => setActiveModal('codex')}
           onOpenP2P={() => setActiveModal('p2p')}
@@ -414,10 +483,19 @@ function FishingGameApp() {
             setSanctuaryTab('pond');
             setActiveModal('sanctuary');
           }}
+          onOpenCampfire={() => {
+            engineRef.current?.toggleCampfire();
+            setActiveModal('campfire');
+          }}
+          onOpenLeaderboard={() => setActiveModal('leaderboard')}
+          onToggleTouchControls={() => setShowTouchControls((v) => !v)}
           onCastSkill={() => engineRef.current?.castActiveSkill()}
           onCallRaidAssist={() => engineRef.current?.callRaidAssist()}
           onStartDuelNear={() => {
             if (hud.nearAiRival) engineRef.current?.startDuelWithRival(hud.nearAiRival.id, 5);
+          }}
+          onStartAiClashNear={() => {
+            if (hud.nearAiRival) engineRef.current?.startAiRodClash(hud.nearAiRival.id, 0);
           }}
           onClaimDuel={() => engineRef.current?.claimDuelReward()}
           onToggleBoat={() => engineRef.current?.toggleBoat()}
@@ -425,12 +503,33 @@ function FishingGameApp() {
           onTogglePause={openPauseToggle}
           onDismissCatch={() => engineRef.current?.dismissCatch()}
           onInteractPortal={() => engineRef.current?.interactPortal()}
-          onInvitePeerClash={() => engineRef.current?.invitePeerToClash()}
+          onInvitePeerClash={(stake) => engineRef.current?.invitePeerToClash(stake ?? 0)}
+          onOpenTradePeer={() => {
+            if (engineRef.current?.openTradeWithPeer()) {
+              setActiveModal('trade');
+            }
+          }}
           onAcceptPeerClash={() => engineRef.current?.acceptPeerClash()}
           onDeclinePeerClash={() => engineRef.current?.declinePeerClash()}
           onCancelPeerClash={() => engineRef.current?.cancelPeerClash()}
         />
       )}
+
+      {/* Mobile Touch Controls */}
+      <MobileControls
+        visible={hud.screen === 'playing' && showTouchControls && activeModal === 'none'}
+        fishingPhase={hud.fishingPhase}
+        skillCooldown={hud.skillCooldown}
+        onMoveVector={(dx, dy) => engineRef.current?.setVirtualMove(dx, dy)}
+        onActionDown={() => engineRef.current?.triggerTouchActionDown()}
+        onActionUp={() => engineRef.current?.triggerTouchActionUp()}
+        onCastSkill={() => engineRef.current?.castActiveSkill()}
+        onCampfire={() => {
+          engineRef.current?.toggleCampfire();
+          setActiveModal('campfire');
+        }}
+        onWave={() => engineRef.current?.triggerWave()}
+      />
 
       {/* Auth notice toast */}
       {authNotice && (
@@ -599,6 +698,42 @@ function FishingGameApp() {
             onStartTribulation={() => engineRef.current?.startTribulation()}
             onCycleWeather={() => engineRef.current?.cycleWeatherNow()}
             onStartDuel={(rivalId, stake) => engineRef.current?.startDuelWithRival(rivalId, stake)}
+          />
+        )}
+
+        {/* Outdoor Campfire Cooking Modal */}
+        {activeModal === 'campfire' && (
+          <CampfireModal
+            open
+            hud={hud}
+            onClose={() => setActiveModal('none')}
+            onCookFish={(speciesId) => engineRef.current?.cookFishAtCampfire(speciesId)}
+            onWarmUp={() => engineRef.current?.warmUpAtCampfire()}
+          />
+        )}
+
+        {/* Global Record Fish Leaderboard & Infinite AI Cultivators Modal */}
+        {activeModal === 'leaderboard' && (
+          <LeaderboardModal
+            open
+            user={user}
+            hud={hud}
+            onClose={() => setActiveModal('none')}
+            onSignIn={() => void handleSignIn()}
+            onDeviceSignIn={() => void handleDeviceSignIn()}
+          />
+        )}
+
+        {/* P2P Direct Trade Modal */}
+        {activeModal === 'trade' && (
+          <P2PTradeModal
+            open
+            hud={hud}
+            onClose={() => setActiveModal('none')}
+            onUpdateOffer={(offer) => engineRef.current?.updateMyTradeOffer(offer)}
+            onToggleLock={() => engineRef.current?.toggleTradeLock()}
+            onConfirm={() => engineRef.current?.confirmTrade()}
+            onCancel={() => engineRef.current?.cancelTrade()}
           />
         )}
       </Suspense>

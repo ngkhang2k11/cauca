@@ -425,13 +425,15 @@ export interface DuelState {
   rewardClaimed: boolean;
 }
 
-export type AiMasterState = 'strolling' | 'fishing' | 'fighting' | 'assisting' | 'reacting';
+export type AiMasterState = 'strolling' | 'fishing' | 'fighting' | 'assisting' | 'reacting' | 'clashing';
 
 export interface RoamingAiMaster {
   id: string;
   name: string;
   title: string;
   realmIndex: number;
+  cultivation: CultivationState;
+  rodLevel: number;
   pathId: CultivationPathId;
   color: string;
   layer: WorldLayer;
@@ -454,6 +456,71 @@ export interface RoamingAiMaster {
   catchesCount: number;
   assistActive: boolean;
   personality: 'aggressive' | 'tactician' | 'chill' | 'mentor';
+  // Live AI-vs-AI Rod Tug-of-War & infinite breakthrough glow
+  aiClashPartnerId?: string;
+  aiClashKnotX?: number;
+  aiClashKnotY?: number;
+  aiClashTimer?: number;
+  aiClashBalance?: number;
+  aiClashCooldown?: number;
+  breakthroughGlowTimer?: number;
+}
+
+export interface CampfireState {
+  x: number;
+  y: number;
+  layer: WorldLayer;
+  remainingSec: number;
+}
+
+export interface SeedBookmark {
+  id: string;
+  seed: string;
+  label: string;
+  x: number;
+  y: number;
+  layer: WorldLayer;
+  biomeLabel: string;
+  createdAtMs: number;
+}
+
+export interface LeaderboardEntry {
+  ownerId: string;
+  displayName: string;
+  fishName: string;
+  speciesId: string;
+  weightKg: number;
+  weightDisplay: string;
+  rarity: FishRarity;
+  biome: BiomeKind;
+  worldSeed: string;
+  realmLabel: string;
+  realmIndex: number;
+  isPublic: boolean;
+  updatedAtMs: number;
+}
+
+export interface P2PTradeOffer {
+  coins: number;
+  spiritStones: number;
+  rodShards: number;
+  secretKeys: number;
+  fishItems: { speciesId: string; name: string; qty: number; weightKg: number; rarity: FishRarity; biome: BiomeKind; baseValue: number }[];
+  mutantUids: string[];
+  mutants: MutantFishRecord[];
+}
+
+export interface P2PTradeState {
+  active: boolean;
+  peerId: string;
+  peerName: string;
+  myOffer: P2PTradeOffer;
+  peerOffer: P2PTradeOffer;
+  myLocked: boolean;
+  peerLocked: boolean;
+  myConfirmed: boolean;
+  peerConfirmed: boolean;
+  statusMessage: string;
 }
 
 export interface RpgState {
@@ -642,11 +709,16 @@ export interface RodClashHudInfo {
   opponentPullDisplay: string;
   isBeingDragged: boolean;
   distanceToKnot: number;
+  stakeStones: number;
+  isAiOpponent: boolean;
+  skillCooldown: number;
+  skillName: string;
 }
 
 export interface PendingClashInvite {
   peerId: string;
   peerName: string;
+  stakeStones: number;
   receivedAt: number;
 }
 
@@ -725,6 +797,10 @@ export interface HudSnapshot {
   // P2P Rod Tug-of-War & drag feedback
   activeClash: RodClashHudInfo | null;
   isBeingDragged: boolean;
-  nearPeer: { id: string; name: string; distance: number; sameLayer: boolean; layerLabel: string } | null;
+  nearPeer: { id: string; name: string; distance: number; sameLayer: boolean; layerLabel: string; x: number; y: number } | null;
   pendingClashInvite: PendingClashInvite | null;
+  // Campfire, Mini-map AI summary, and P2P Trade
+  campfire: CampfireState | null;
+  aiMastersSummary: { id: string; name: string; realmLabel: string; realmIndex: number; color: string; x: number; y: number; layer: WorldLayer; clashing: boolean }[];
+  activeTrade: P2PTradeState | null;
 }

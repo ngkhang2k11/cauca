@@ -353,5 +353,101 @@ service cloud.firestore {
           && isRoomMember(roomId);
       }
     }
+
+    // --- Collection: /leaderboard/{entryId} (Global record fish leaderboard, PII-free) ---
+    function isValidLeaderboardEntry(data, entryId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'displayName',
+          'fishName',
+          'speciesId',
+          'weightKg',
+          'weightDisplay',
+          'rarity',
+          'biome',
+          'worldSeed',
+          'realmLabel',
+          'realmIndex',
+          'isPublic',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'displayName',
+          'fishName',
+          'speciesId',
+          'weightKg',
+          'weightDisplay',
+          'rarity',
+          'biome',
+          'worldSeed',
+          'realmLabel',
+          'realmIndex',
+          'isPublic',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == entryId
+        && data.ownerId == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32
+        && data.fishName is string && data.fishName.size() >= 1 && data.fishName.size() <= 48
+        && data.speciesId is string && data.speciesId.size() >= 1 && data.speciesId.size() <= 48 && data.speciesId.matches('^[a-zA-Z0-9_\\-]+$')
+        && (data.weightKg is int || data.weightKg is float) && data.weightKg >= 0.01 && data.weightKg <= 1000000000000
+        && data.weightDisplay is string && data.weightDisplay.size() >= 1 && data.weightDisplay.size() <= 32
+        && data.rarity is string && (data.rarity == 'common' || data.rarity == 'uncommon' || data.rarity == 'rare' || data.rarity == 'epic' || data.rarity == 'legendary')
+        && data.biome is string && data.biome.size() >= 1 && data.biome.size() <= 32
+        && isValidSeed(data.worldSeed)
+        && data.realmLabel is string && data.realmLabel.size() >= 1 && data.realmLabel.size() <= 48
+        && data.realmIndex is int && data.realmIndex >= 0 && data.realmIndex <= 999999
+        && data.isPublic is bool && data.isPublic == true
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /leaderboard/{entryId} {
+      allow get: if isSignedIn()
+        && isValidId(entryId)
+        && existing().isPublic == true;
+
+      allow list: if isSignedIn()
+        && resource.data.isPublic == true;
+
+      allow create: if isSignedIn()
+        && isValidId(entryId)
+        && entryId == request.auth.uid
+        && isValidLeaderboardEntry(incoming(), entryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(entryId)
+        && entryId == request.auth.uid
+        && isValidLeaderboardEntry(incoming(), entryId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().isPublic == existing().isPublic
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().weightKg >= existing().weightKg
+        && incoming().realmIndex >= existing().realmIndex
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'fishName',
+          'speciesId',
+          'weightKg',
+          'weightDisplay',
+          'rarity',
+          'biome',
+          'worldSeed',
+          'realmLabel',
+          'realmIndex',
+          'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn()
+        && isValidId(entryId)
+        && entryId == request.auth.uid
+        && existing().ownerId == request.auth.uid;
+    }
   }
 }

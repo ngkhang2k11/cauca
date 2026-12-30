@@ -1,4 +1,5 @@
-import { BookOpen, Building2, Pause, Save, Sparkles, Trophy, Users, Volume2, VolumeX } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
+import { ArrowLeftRight, BookOpen, Building2, Crown, Flame, Gamepad2, Pause, Save, Sparkles, Trophy, Users, Volume2, VolumeX } from 'lucide-react';
 import { getTreasureMapById } from '../game/citySystems';
 import { formatBigNumber, formatWeightVi } from '../game/cultivation';
 import { BIOME_LABELS, HABITAT_LABELS, getRodTier } from '../game/fishCatalog';
@@ -8,22 +9,29 @@ import { FishPixelIcon } from './FishIcon';
 interface GameHudProps {
   hud: HudSnapshot;
   p2pStatus: P2PStatusInfo;
+  showTouchControls: boolean;
+  miniMapSlot?: ReactNode;
   onOpenSaves: () => void;
   onOpenCodex: () => void;
   onOpenP2P: () => void;
   onOpenCity: () => void;
   onOpenTournament: () => void;
   onOpenSanctuary: () => void;
+  onOpenCampfire: () => void;
+  onOpenLeaderboard: () => void;
+  onToggleTouchControls: () => void;
   onCastSkill: () => void;
   onCallRaidAssist: () => void;
   onStartDuelNear: () => void;
+  onStartAiClashNear: () => void;
   onClaimDuel: () => void;
   onToggleBoat: () => void;
   onToggleMute: () => void;
   onTogglePause: () => void;
   onDismissCatch: () => void;
   onInteractPortal: () => void;
-  onInvitePeerClash: () => void;
+  onInvitePeerClash: (stakeStones?: number) => void;
+  onOpenTradePeer: () => void;
   onAcceptPeerClash: () => void;
   onDeclinePeerClash: () => void;
   onCancelPeerClash: () => void;
@@ -40,15 +48,21 @@ function formatClock(timeOfDay: number): string {
 export function GameHud({
   hud,
   p2pStatus,
+  showTouchControls,
+  miniMapSlot,
   onOpenSaves,
   onOpenCodex,
   onOpenP2P,
   onOpenCity,
   onOpenTournament,
   onOpenSanctuary,
+  onOpenCampfire,
+  onOpenLeaderboard,
+  onToggleTouchControls,
   onCastSkill,
   onCallRaidAssist,
   onStartDuelNear,
+  onStartAiClashNear,
   onClaimDuel,
   onToggleBoat,
   onToggleMute,
@@ -56,10 +70,12 @@ export function GameHud({
   onDismissCatch,
   onInteractPortal,
   onInvitePeerClash,
+  onOpenTradePeer,
   onAcceptPeerClash,
   onDeclinePeerClash,
   onCancelPeerClash,
 }: GameHudProps) {
+  const [clashStake, setClashStake] = useState<0 | 5 | 15 | 30>(0);
   const rod = getRodTier(hud.rodLevel);
   const activeMap = getTreasureMapById(hud.rpg.activeMapId);
   const activeMapCharges = activeMap ? hud.rpg.ownedMaps[activeMap.id] ?? 0 : 0;
@@ -199,7 +215,48 @@ export function GameHud({
 
         {/* Top-right: Compact Square Utility Controls */}
         <div className="pointer-events-auto flex flex-col items-end gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenLeaderboard();
+              }}
+              aria-label="Bảng xếp hạng"
+              title="Bảng Xếp Hạng Cá Kỷ Lục & Tu Tiên AI"
+              className="hud-btn flex h-9 w-9 items-center justify-center rounded sm:h-10 sm:w-10"
+            >
+              <Crown className="h-4 w-4 text-[#d97706]" />
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenCampfire();
+              }}
+              aria-label="Bếp lửa nướng cá"
+              title="Bếp lửa nướng cá [K]"
+              className="hud-btn flex h-9 w-9 items-center justify-center rounded sm:h-10 sm:w-10"
+            >
+              <Flame className="h-4 w-4 text-[#ea580c]" />
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleTouchControls();
+              }}
+              aria-label="Điều khiển cảm ứng"
+              title={showTouchControls ? 'Ẩn nút cảm ứng' : 'Bật nút cảm ứng di động'}
+              className={`hud-btn flex h-9 w-9 items-center justify-center rounded sm:h-10 sm:w-10 ${
+                showTouchControls ? 'border-[#2d6a4f] bg-[#e3f1e8]' : ''
+              }`}
+            >
+              <Gamepad2 className="h-4 w-4 text-[#2d6a4f]" />
+            </button>
             <button
               type="button"
               tabIndex={-1}
@@ -209,7 +266,7 @@ export function GameHud({
               }}
               aria-label="Động Phủ Tu Ngư"
               title="Linh Trì, Lai Tạo, Dị Vật & Đấu Giá Đêm [V]"
-              className="hud-btn flex h-10 w-10 items-center justify-center rounded"
+              className="hud-btn flex h-9 w-9 items-center justify-center rounded sm:h-10 sm:w-10"
             >
               <Sparkles className="h-4 w-4 text-[#6b3d8f]" />
             </button>
@@ -318,6 +375,9 @@ export function GameHud({
               <Pause className="h-4 w-4 text-[#3d3429]" />
             </button>
           </div>
+
+          {/* Mini-map & Seed Bookmarks */}
+          {miniMapSlot}
 
           {/* Live AI Tournament mini-card */}
           {hud.activeTournament && (
@@ -507,7 +567,12 @@ export function GameHud({
         {hud.pendingClashInvite && !hud.activeClash && (
           <div className="pointer-events-auto wood-panel flex w-full max-w-sm items-center justify-between gap-2.5 rounded-md border-[#d99b26] px-3.5 py-2.5">
             <div className="min-w-0 text-xs font-bold text-[#21261e]">
-              {hud.pendingClashInvite.peerName} thách Đấu Cần!
+              {hud.pendingClashInvite.peerName} thách Đấu Cần
+              {hud.pendingClashInvite.stakeStones > 0 ? (
+                <span className="ml-1 font-mono text-[#9e6514]">
+                  (Cược {hud.pendingClashInvite.stakeStones} LT)
+                </span>
+              ) : '!'}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <button
@@ -528,12 +593,15 @@ export function GameHud({
           </div>
         )}
 
-        {/* Active P2P Rod Tug-of-War Clash Bar */}
+        {/* Active P2P / AI Rod Tug-of-War Clash Bar */}
         {hud.fishingPhase === 'rod_clash' && hud.activeClash && (
           <div className="pointer-events-auto wood-panel w-full max-w-md rounded-md border-[#d99b26] p-3.5">
             <div className="flex items-center justify-between text-xs font-bold text-[#21261e]">
               <span className="text-[#1f6a46]">Bạn ({hud.activeClash.localPullDisplay})</span>
-              <span className="font-mono text-[11px] text-[#9e6514]">ĐẤU CẦN</span>
+              <span className="font-mono text-[11px] text-[#9e6514]">
+                {hud.activeClash.isAiOpponent ? 'ĐẤU CẦN AI' : 'ĐẤU CẦN P2P'}
+                {hud.activeClash.stakeStones > 0 ? ` · ${hud.activeClash.stakeStones} LT` : ''}
+              </span>
               <span className="text-[#a33b2e]">
                 {hud.activeClash.opponentName} ({hud.activeClash.opponentPullDisplay})
               </span>
@@ -553,23 +621,39 @@ export function GameHud({
               />
               <div className="pointer-events-none absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-[#21261e]/40" />
             </div>
-            <div className="mt-1.5 flex items-center justify-between text-[11px] font-medium text-[#4a3f32]">
-              <span>
+            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] font-medium text-[#4a3f32]">
+              <span className="truncate">
                 {hud.activeClash.isBeingDragged
-                  ? 'Đang bị kéo lết! Nhấn Space + lùi chân!'
-                  : 'Giữ/nhấn Space & đi lùi để kéo mạnh hơn!'}
+                  ? 'Đang bị kéo lết! Space + lùi chân!'
+                  : 'Space + đi lùi để kéo mạnh hơn!'}
               </span>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onCancelPeerClash();
-                }}
-                className="hud-btn rounded px-2 py-0.5 text-[10px] font-semibold"
-              >
-                Thu dây
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  disabled={hud.activeClash.skillCooldown > 0}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onCastSkill();
+                  }}
+                  className="amber-btn rounded px-2.5 py-1 text-[10px] font-bold disabled:opacity-55"
+                >
+                  {hud.activeClash.skillCooldown > 0
+                    ? `${Math.ceil(hud.activeClash.skillCooldown)}s`
+                    : `${hud.activeClash.skillName} [Q]`}
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onCancelPeerClash();
+                  }}
+                  className="hud-btn rounded px-2 py-1 text-[10px] font-semibold"
+                >
+                  Thu dây
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -581,35 +665,84 @@ export function GameHud({
           </div>
         )}
 
-        {/* Challenge Connected P2P Friend */}
+        {/* Challenge / Trade with Connected P2P Friend */}
         {hud.fishingPhase === 'idle' && hud.nearPeer && !hud.activeClash && !hud.pendingClashInvite && (
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onInvitePeerClash();
-            }}
-            className="pointer-events-auto amber-btn rounded px-4 py-1.5 text-xs font-bold shadow-md"
-          >
-            {hud.nearPeer.sameLayer
-              ? `Thách đấu cần ${hud.nearPeer.name}`
-              : `${hud.nearPeer.name} đang ở ${hud.nearPeer.layerLabel}`}
-          </button>
+          <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5">
+            {hud.nearPeer.sameLayer && (
+              <div className="hud-plate flex items-center gap-1 rounded px-2 py-1 text-[10px] font-bold">
+                <span className="text-[#5c4f3d]">Cược:</span>
+                {([0, 5, 15, 30] as const).map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    tabIndex={-1}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      setClashStake(amt);
+                    }}
+                    className={`rounded px-1.5 py-0.5 font-mono ${
+                      clashStake === amt ? 'bg-[#d97706] text-white' : 'bg-[#e6dccb] text-[#3d3429]'
+                    }`}
+                  >
+                    {amt}
+                  </button>
+                ))}
+                <span className="text-[#5c4f3d]">LT</span>
+              </div>
+            )}
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onInvitePeerClash(clashStake);
+              }}
+              className="amber-btn rounded px-3.5 py-1.5 text-xs font-bold shadow-md"
+            >
+              {hud.nearPeer.sameLayer
+                ? `Đấu cần ${hud.nearPeer.name}${clashStake > 0 ? ` (${clashStake} LT)` : ''}`
+                : `${hud.nearPeer.name} đang ở ${hud.nearPeer.layerLabel}`}
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenTradePeer();
+              }}
+              className="primary-btn flex items-center gap-1 rounded px-3 py-1.5 text-xs font-bold shadow-md"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5" />
+              Giao dịch P2P
+            </button>
+          </div>
         )}
 
-        {hud.fishingPhase === 'idle' && hud.nearAiRival && !hud.activeDuel && (
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onStartDuelNear();
-            }}
-            className="pointer-events-auto amber-btn rounded px-4 py-1.5 text-xs font-bold shadow-md"
-          >
-            Thách đấu 1v1 {hud.nearAiRival.name} [V]
-          </button>
+        {hud.fishingPhase === 'idle' && hud.nearAiRival && !hud.activeDuel && !hud.activeClash && (
+          <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onStartAiClashNear();
+              }}
+              className="primary-btn rounded px-3.5 py-1.5 text-xs font-bold shadow-md"
+            >
+              Đấu cần {hud.nearAiRival.name} (AI)
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onStartDuelNear();
+              }}
+              className="amber-btn rounded px-3.5 py-1.5 text-xs font-bold shadow-md"
+            >
+              Thách đấu 1v1 {hud.nearAiRival.name} [V]
+            </button>
+          </div>
         )}
 
         {hud.fishingPhase === 'idle' && (hud.nearBoatDock || hud.onBoat) && (

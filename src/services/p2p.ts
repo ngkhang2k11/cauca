@@ -12,7 +12,7 @@ import {
 } from 'firebase/firestore';
 import { sanitizeSeed } from '../game/rng';
 import { chunkIceCandidates, parseIcePayload } from '../game/syncHelpers';
-import type { FishingPhase, Facing, P2PStatusInfo, RemotePeerState, WorldLayer } from '../game/types';
+import type { Facing, FishingPhase, P2PStatusInfo, P2PTradeOffer, RemotePeerState, WorldLayer } from '../game/types';
 import { OperationType, auth, db, handleFirestoreError } from './firebase';
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -39,7 +39,12 @@ export type PeerPacketType =
   | 'clash_start'
   | 'clash_state'
   | 'clash_pull'
-  | 'clash_end';
+  | 'clash_skill'
+  | 'clash_end'
+  | 'trade_offer'
+  | 'trade_lock'
+  | 'trade_confirm'
+  | 'trade_cancel';
 
 export interface PeerSyncPacket {
   type: PeerPacketType;
@@ -69,8 +74,14 @@ export interface PeerSyncPacket {
   /** Progress from host perspective: -1 = host wins, +1 = guest wins */
   clashProgress?: number;
   clashTension?: number;
+  stakeStones?: number;
+  skillName?: string;
+  skillColor?: string;
   winnerRole?: 'host' | 'guest' | 'draw';
   clashReason?: string;
+  // P2P direct trade payload
+  tradeOffer?: P2PTradeOffer;
+  tradeLocked?: boolean;
 }
 
 export interface P2PCallbacks {

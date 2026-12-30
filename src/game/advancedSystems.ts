@@ -464,6 +464,13 @@ export function createRoamingAiMasters(): RoamingAiMaster[] {
       name: r.name,
       title: `${getRealm(r.realmIndex).name} · ${r.title}`,
       realmIndex: r.realmIndex,
+      cultivation: {
+        pathId: r.pathId,
+        realmIndex: r.realmIndex,
+        subStage: 1 + (i % 5),
+        xp: 0,
+      },
+      rodLevel: Math.min(8, 1 + Math.floor(r.realmIndex / 2)),
       pathId: r.pathId,
       color: r.color,
       layer: spot.layer,
@@ -483,6 +490,8 @@ export function createRoamingAiMasters(): RoamingAiMaster[] {
       catchesCount: 0,
       assistActive: false,
       personality: PERSONALITIES[i % PERSONALITIES.length],
+      aiClashCooldown: 6 + i * 1.5,
+      breakthroughGlowTimer: 0,
     };
   });
 }

@@ -223,6 +223,107 @@
         "payload",
         "createdAt"
       ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Bản ghi kỷ lục cá nặng nhất toàn server của mỗi người chơi (không chứa PII).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase của người câu."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Tên hiển thị công khai trên bảng xếp hạng."
+        },
+        "fishName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Tên loài cá kỷ lục."
+        },
+        "speciesId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Mã loài cá."
+        },
+        "weightKg": {
+          "type": "number",
+          "description": "Cân nặng kỷ lục (kg)."
+        },
+        "weightDisplay": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Chuỗi hiển thị cân nặng (ví dụ: 1.2 tỉ cân)."
+        },
+        "rarity": {
+          "type": "string",
+          "enum": ["common", "uncommon", "rare", "epic", "legendary"],
+          "description": "Độ hiếm của cá."
+        },
+        "biome": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Hệ sinh thái nơi câu được cá."
+        },
+        "worldSeed": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[A-Za-z0-9\\-_]+$",
+          "description": "Seed thế giới nơi bắt được cá kỷ lục."
+        },
+        "realmLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Cảnh giới tu tiên hiện tại."
+        },
+        "realmIndex": {
+          "type": "number",
+          "description": "Chỉ số cảnh giới tu tiên."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Đánh dấu bản ghi công khai trên bảng xếp hạng."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm tạo bản ghi."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm cập nhật gần nhất."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "fishName",
+        "speciesId",
+        "weightKg",
+        "weightDisplay",
+        "rarity",
+        "biome",
+        "worldSeed",
+        "realmLabel",
+        "realmIndex",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -237,6 +338,10 @@
     "/rooms/{roomId}/signals/{signalId}": {
       "schema": { "$ref": "#/entities/P2PSignal" },
       "description": "Tín hiệu kết nối WebRTC (offer, answer, ICE) giữa hai người chơi trong cùng phòng."
+    },
+    "/leaderboard/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Bảng xếp hạng cá kỷ lục toàn server (1 tài liệu mỗi người chơi, công khai không chứa PII)."
     }
   }
 }

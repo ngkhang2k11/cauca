@@ -62,6 +62,7 @@ import type {
   ActiveTournamentState,
   AuctionLot,
   BiomeKind,
+  CampfireState,
   CatchRecord,
   CultivationPathId,
   DuelState,
@@ -72,6 +73,8 @@ import type {
   GameScreenState,
   HabitatKind,
   HudSnapshot,
+  P2PTradeOffer,
+  P2PTradeState,
   PendingClashInvite,
   RelicLootRecord,
   RemotePeerState,
@@ -150,6 +153,8 @@ export interface EngineCallbacks {
   onOpenCityTab?: (tab: 'shop' | 'inn' | 'market' | 'maps' | 'quests' | 'cultivation') => void;
   onOpenTournamentModal?: () => void;
   onOpenSanctuaryTab?: (tab: 'pond' | 'relics' | 'auction' | 'arena') => void;
+  onOpenCampfire?: () => void;
+  onCatchRecord?: (record: CatchRecord, seed: string, realmLabel: string, realmIndex: number) => void;
 }
 
 const ZOOM = 3; // crisp 16x16 pixel art rendered at 48x48 screen pixels
@@ -279,6 +284,11 @@ export class FishingWorldEngine {
   private pointerActive = false;
   private spaceJustPressed = false;
   private actionHeld = false;
+  private virtualMoveX = 0;
+  private virtualMoveY = 0;
+  private campfire: CampfireState | null = null;
+  private activeTrade: P2PTradeState | null = null;
+  private sessionBestKg = 0;
 
   // Pools (Zero-GC)
   private ripples: Ripple[] = Array.from({ length: 36 }, () => ({
@@ -344,6 +354,10 @@ export class FishingWorldEngine {
     opponentPull: number;
     startedAt: number;
     backstepBoost: number;
+    stakeStones: number;
+    isAiOpponent: boolean;
+    aiMasterId?: string;
+    aiSkillTimer: number;
   } | null = null;
 
   // Throttled HUD sync
@@ -536,6 +550,12 @@ export class FishingWorldEngine {
       return;
     }
 
+    if (code === 'KeyK') {
+      this.toggleCampfire();
+      this.callbacks.onOpenCampfire?.();
+      return;
+    }
+
     if (code === 'KeyV') {
       const rival = this.findNearbyAiRival(3.2);
       if (rival && !this.activeDuel) {
@@ -622,6 +642,133 @@ export class FishingWorldEngine {
   };
 
   // --- Public Control API ---
+  public setVirtualMove(dx: number, dy: number): void {
+    this.virtualMoveX = Math.max(-1, Math.min(1, dx));
+    this.virtualMoveY = Math.max(-1, Math.min(1, dy));
+  }
+
+  public triggerTouchActionDown(): void {
+    if (this.screen !== 'playing') return;
+    this.audio.unlock();
+    this.pointerActive = false;
+    this.actionHeld = true;
+    if (this.fishingPhase === 'rod_clash') {
+      this.clashTapBoost = Math.min(1.4, this.clashTapBoost + 0.42);
+    }
+    this.spaceJustPressed = true;
+  }
+
+  public triggerTouchActionUp(): void {
+    this.actionHeld = this.keys.has('Space') || this.pointerDown;
+    if (this.fishingPhase === 'charging' && this.screen === 'playing') {
+      this.releaseCast();
+    }
+  }
+
+  public sampleMiniMapTerrain = (wx: number, wy: number): 'land' | 'water' | 'rad' | 'cave' | 'hidden' => {
+    const tile = this.getActiveTileAt(Math.floor(wx), Math.floor(wy));
+    if (tile.biome === 'radiation' || tile.kind.startsWith('rad_')) {
+      return isWaterTile(tile.kind) ? 'rad' : 'land';
+    }
+    if (tile.kind === 'pond_hidden') return 'hidden';
+    if (isWaterTile(tile.kind)) return 'water';
+    if (this.worldLayer === 'cave' || tile.kind === 'cave_wall') return 'cave';
+    return 'land';
+  };
+
+  public toggleCampfire(): CampfireState | null {
+    if (this.campfire && this.campfire.layer === this.worldLayer && Math.hypot(this.campfire.x - this.playerX, this.campfire.y - this.playerY) < 4.5) {
+      this.emitHud(true);
+      return this.campfire;
+    }
+    if (this.rpg.onBoat) {
+      this.showToast('Không thể nhóm lửa trên thuyền! Hãy cập bến lên bờ.');
+      return this.campfire;
+    }
+    const [fx, fy] = this.getFacingVec();
+    const candidates = [
+      { x: this.playerX + fx * 1.15, y: this.playerY + fy * 1.15 },
+      { x: this.playerX + 1.0, y: this.playerY },
+      { x: this.playerX - 1.0, y: this.playerY },
+      { x: this.playerX, y: this.playerY + 1.0 },
+    ];
+    let spot = { x: this.playerX, y: this.playerY };
+    for (const c of candidates) {
+      if (this.isActiveWalkable(c.x, c.y) && !this.isActiveWaterAt(c.x, c.y)) {
+        spot = c;
+        break;
+      }
+    }
+    this.campfire = { x: spot.x, y: spot.y, layer: this.worldLayer, remainingSec: 180 };
+    this.spawnSplashBurst(spot.x, spot.y, 10, '#fb923c');
+    this.showToast('Đã nhóm bếp lửa dã ngoại! (Nướng cá để hồi máu & tăng Tu Vi)');
+    this.emitHud(true);
+    return this.campfire;
+  }
+
+  public warmUpAtCampfire(): void {
+    this.rpg.hp = Math.min(this.rpg.maxHp, this.rpg.hp + 15);
+    this.rpg.stamina = Math.min(this.rpg.maxStamina, this.rpg.stamina + 18);
+    if (this.campfire) {
+      this.campfire.remainingSec = Math.min(180, this.campfire.remainingSec + 45);
+      this.spawnSplashBurst(this.campfire.x, this.campfire.y, 6, '#fde047');
+    }
+    this.persistRpg();
+    this.showToast('Sưởi ấm bên bếp lửa (+15 Máu, +18 Thể lực)!');
+    this.emitHud(true);
+  }
+
+  public cookFishAtCampfire(speciesId: string): boolean {
+    const entry = this.rpg.fishBag[speciesId];
+    if (!entry || entry.qty <= 0) {
+      this.showToast('Không còn cá này trong túi.');
+      return false;
+    }
+    entry.qty -= 1;
+    if (entry.qty <= 0) delete this.rpg.fishBag[speciesId];
+    const rarityMult =
+      entry.rarity === 'legendary'
+        ? 5
+        : entry.rarity === 'epic'
+        ? 3.2
+        : entry.rarity === 'rare'
+        ? 2.2
+        : entry.rarity === 'uncommon'
+        ? 1.5
+        : 1;
+    const foodGain = Math.min(100, Math.round(28 * rarityMult));
+    const hpGain = Math.min(100, Math.round(22 * rarityMult));
+    const stamGain = Math.min(100, Math.round(26 * rarityMult));
+    const xpGain = Math.round(45 * rarityMult + Math.min(4000, entry.weightKg * 2));
+    this.rpg.food = Math.min(this.rpg.maxFood, this.rpg.food + foodGain);
+    this.rpg.hp = Math.min(this.rpg.maxHp, this.rpg.hp + hpGain);
+    this.rpg.stamina = Math.min(this.rpg.maxStamina, this.rpg.stamina + stamGain);
+    this.grantCultivationXp(xpGain);
+    const buffVal = entry.rarity === 'legendary' ? 0.55 : entry.rarity === 'epic' ? 0.35 : 0.2;
+    const existing = this.rpg.activeBuffs.find((b) => b.kind === 'xp');
+    if (existing) {
+      existing.value = Math.max(existing.value, buffVal);
+      existing.remainingCatches = Math.min(10, existing.remainingCatches + 2);
+      existing.label = `Cá nướng (+${Math.round(existing.value * 100)}% Tu Vi)`;
+    } else {
+      this.rpg.activeBuffs.push({
+        kind: 'xp',
+        value: buffVal,
+        remainingCatches: 3,
+        label: `Cá nướng (+${Math.round(buffVal * 100)}% Tu Vi)`,
+      });
+    }
+    if (this.campfire) {
+      this.campfire.remainingSec = 180;
+      this.spawnSplashBurst(this.campfire.x, this.campfire.y, 10, '#fb923c');
+    }
+    this.audio.playCatch(false);
+    this.persistRpg();
+    this.showToast(`Nướng ${entry.name}! +${foodGain} ăn · +${hpGain} máu · +${formatBigNumber(xpGain)} Tu Vi!`);
+    this.emitHud(true);
+    return true;
+  }
+
   public setLocalPlayerName(name: string): void {
     this.localPlayerName = name.trim().slice(0, 24) || 'Người câu';
   }
@@ -1259,8 +1406,8 @@ export class FishingWorldEngine {
 
   // --- Advanced Unique Systems Public API ---
   public castActiveSkill(): boolean {
-    if (this.fishingPhase !== 'reeling' || !this.activeFish) {
-      this.showToast('Chỉ dùng tuyệt chiêu Công Pháp [Q] khi đang kéo cá!');
+    if (this.fishingPhase !== 'reeling' && this.fishingPhase !== 'rod_clash') {
+      this.showToast('Chỉ dùng tuyệt chiêu Công Pháp [Q] khi đang kéo cá hoặc Đấu Cần!');
       return false;
     }
     if (this.skillCooldown > 0) {
@@ -1269,6 +1416,43 @@ export class FishingWorldEngine {
     }
     const skill = getSkillForPath(this.rpg.cultivation.pathId);
     this.skillCooldown = skill.cooldownSec;
+
+    if (this.fishingPhase === 'rod_clash' && this.activeClashState) {
+      const clash = this.activeClashState;
+      this.clashTapBoost = Math.min(2.2, this.clashTapBoost + 1.15);
+      clash.localPull += 1.6;
+      const iAmHost = clash.isAiOpponent || this.p2pRole === 'host' || this.p2pRole === null;
+      if (iAmHost) {
+        clash.progressHost = Math.max(-0.98, clash.progressHost - 0.24);
+        clash.tension = Math.min(1, clash.tension + 0.22);
+      }
+      if (!clash.isAiOpponent) {
+        this.emitP2PEvent('clash_skill', {
+          clashId: clash.clashId,
+          skillName: skill.name,
+          skillColor: skill.vfxColor,
+          pullForce: Number((clash.localPull + 1.2).toFixed(2)),
+        });
+      }
+      this.shake = 0.42;
+      this.activeVfx.push({
+        x: clash.knotX,
+        y: clash.knotY,
+        color: skill.vfxColor,
+        kind: skill.vfxKind,
+        life: 0,
+        maxLife: 1.05,
+        label: skill.name,
+      });
+      this.spawnRipple(clash.knotX, clash.knotY, 2.5, skill.vfxColor);
+      this.spawnSplashBurst(clash.knotX, clash.knotY, 20, skill.vfxColor);
+      this.audio.playCatch(false);
+      this.showToast(`PHẢN ĐÒN ĐẤU CẦN: ${skill.name}!`);
+      this.emitHud(true);
+      return true;
+    }
+
+    if (!this.activeFish) return false;
     this.reelTension = Math.max(0.05, this.reelTension - skill.tensionDrop);
     this.reelProgress = Math.min(0.99, this.reelProgress + skill.progressBoost);
     this.fishStunTimer = Math.max(this.fishStunTimer, skill.stunSec);
@@ -1726,8 +1910,8 @@ export class FishingWorldEngine {
     return 'Mặt đất';
   }
 
-  private findNearestPeer(): { id: string; name: string; distance: number; sameLayer: boolean; layerLabel: string } | null {
-    let best: { id: string; name: string; distance: number; sameLayer: boolean; layerLabel: string } | null = null;
+  private findNearestPeer(): { id: string; name: string; distance: number; sameLayer: boolean; layerLabel: string; x: number; y: number } | null {
+    let best: { id: string; name: string; distance: number; sameLayer: boolean; layerLabel: string; x: number; y: number } | null = null;
     for (const peer of this.remotePeers.values()) {
       const sameLayer = (peer.worldLayer ?? 'surface') === this.worldLayer;
       const dist = Math.hypot(peer.renderX - this.playerX, peer.renderY - this.playerY);
@@ -1738,13 +1922,15 @@ export class FishingWorldEngine {
           distance: dist,
           sameLayer,
           layerLabel: this.getLayerDisplayLabel(peer.worldLayer ?? 'surface'),
+          x: peer.renderX,
+          y: peer.renderY,
         };
       }
     }
     return best;
   }
 
-  public invitePeerToClash(): void {
+  public invitePeerToClash(stakeStones = 0): void {
     const peerEntry = Array.from(this.remotePeers.values())[0];
     if (!peerEntry) {
       this.showToast('Chưa có bạn câu nào đang nối P2P.');
@@ -1758,14 +1944,66 @@ export class FishingWorldEngine {
       this.showToast('Đang trong trận đấu cần!');
       return;
     }
+    const cleanStake = Math.max(0, Math.floor(stakeStones));
+    if (cleanStake > this.rpg.spiritStones) {
+      this.showToast(`Bạn không đủ ${cleanStake} linh thạch để đặt cược!`);
+      return;
+    }
     const target = this.findActiveWaterTarget(this.playerX, this.playerY, this.facing, 6.2);
     if (!target) {
       this.showToast('Hãy đứng gần bờ hồ/suối để thách đấu cần!');
       return;
     }
-    this.emitP2PEvent('clash_invite');
-    this.showToast(`Đã gửi lời thách đấu cần tới ${peerEntry.name}!`);
+    this.emitP2PEvent('clash_invite', { stakeStones: cleanStake });
+    this.showToast(`Đã gửi lời thách đấu cần${cleanStake > 0 ? ` (Cược ${cleanStake} LT)` : ''} tới ${peerEntry.name}!`);
     this.emitHud(true);
+  }
+
+  public startAiRodClash(aiId: string, stakeStones = 0): boolean {
+    const ai = this.roamingMasters.find((m) => m.id === aiId);
+    if (!ai) {
+      this.showToast('Không tìm thấy cao thủ AI gần đây.');
+      return false;
+    }
+    if (ai.layer !== this.worldLayer) {
+      this.showToast(`${ai.name} đang ở khu vực khác.`);
+      return false;
+    }
+    if (this.activeClashState) {
+      this.showToast('Đang trong trận đấu cần!');
+      return false;
+    }
+    const cleanStake = Math.max(0, Math.floor(stakeStones));
+    if (cleanStake > this.rpg.spiritStones) {
+      this.showToast(`Không đủ ${cleanStake} linh thạch để cược đấu cần!`);
+      return false;
+    }
+    const midX = (this.playerX + ai.x) * 0.5;
+    const midY = (this.playerY + ai.y) * 0.5;
+    const safeKnot = this.findNearestWaterPoint(midX, midY, 8) ?? this.findActiveWaterTarget(this.playerX, this.playerY, this.facing, 6.2);
+    if (!safeKnot) {
+      this.showToast('Hãy đứng gần mặt nước để đấu cần cùng cao thủ AI!');
+      return false;
+    }
+    if (cleanStake > 0) this.rpg.spiritStones -= cleanStake;
+    // Release any AI-vs-AI pairing cleanly
+    if (ai.aiClashPartnerId) {
+      const p = this.roamingMasters.find((x) => x.id === ai.aiClashPartnerId);
+      if (p) {
+        p.aiClashPartnerId = undefined;
+        p.aiState = 'strolling';
+      }
+      ai.aiClashPartnerId = undefined;
+    }
+    ai.casting = true;
+    ai.aiState = 'fighting';
+    ai.bobberX = safeKnot.x;
+    ai.bobberY = safeKnot.y;
+    ai.speech = 'Tới luôn! Xem ai kéo khỏe hơn!';
+    ai.speechTimer = 2.6;
+    const clashId = `ai_${Date.now().toString(36)}`;
+    this.startRodClash(ai.id, `${ai.name} (AI)`, clashId, safeKnot.x, safeKnot.y, false, cleanStake, true, ai.id);
+    return true;
   }
 
   public acceptPeerClash(): void {
@@ -1778,6 +2016,13 @@ export class FishingWorldEngine {
       this.emitHud(true);
       return;
     }
+    const cleanStake = Math.max(0, Math.floor(invite.stakeStones ?? 0));
+    if (cleanStake > this.rpg.spiritStones) {
+      this.emitP2PEvent('clash_decline');
+      this.showToast(`Không đủ ${cleanStake} linh thạch để nhận lời thách đấu!`);
+      this.emitHud(true);
+      return;
+    }
     const midX = (this.playerX + peer.x) * 0.5;
     const midY = (this.playerY + peer.y) * 0.5;
     const safeKnot = this.findNearestWaterPoint(midX, midY, 8);
@@ -1786,9 +2031,10 @@ export class FishingWorldEngine {
       this.emitHud(true);
       return;
     }
+    if (cleanStake > 0) this.rpg.spiritStones -= cleanStake;
     const clashId = `c_${Date.now().toString(36)}`;
-    this.emitP2PEvent('clash_accept', { clashId, knotX: safeKnot.x, knotY: safeKnot.y });
-    this.startRodClash(peer.id, peer.name, clashId, safeKnot.x, safeKnot.y, true);
+    this.emitP2PEvent('clash_accept', { clashId, knotX: safeKnot.x, knotY: safeKnot.y, stakeStones: cleanStake });
+    this.startRodClash(peer.id, peer.name, clashId, safeKnot.x, safeKnot.y, true, cleanStake, false);
   }
 
   public declinePeerClash(): void {
@@ -1801,7 +2047,170 @@ export class FishingWorldEngine {
 
   public cancelPeerClash(): void {
     if (!this.activeClashState) return;
-    this.endRodClash('draw', 'Đã thu dây dừng đấu cần.', true);
+    this.endRodClash('draw', 'Đã thu dây dừng đấu cần.', !this.activeClashState.isAiOpponent);
+  }
+
+  // --- P2P Direct Trade API ---
+  private makeEmptyTradeOffer(): P2PTradeOffer {
+    return { coins: 0, spiritStones: 0, rodShards: 0, secretKeys: 0, fishItems: [], mutantUids: [], mutants: [] };
+  }
+
+  public openTradeWithPeer(): boolean {
+    const peer = Array.from(this.remotePeers.values())[0];
+    if (!peer) {
+      this.showToast('Chưa có bạn câu nào đang nối P2P.');
+      return false;
+    }
+    if (!this.activeTrade) {
+      this.activeTrade = {
+        active: true,
+        peerId: peer.id,
+        peerName: peer.name,
+        myOffer: this.makeEmptyTradeOffer(),
+        peerOffer: this.makeEmptyTradeOffer(),
+        myLocked: false,
+        peerLocked: false,
+        myConfirmed: false,
+        peerConfirmed: false,
+        statusMessage: 'Chọn vật phẩm rồi nhấn Khoá đề nghị.',
+      };
+      this.emitP2PEvent('trade_offer', { tradeOffer: this.activeTrade.myOffer });
+    }
+    this.emitHud(true);
+    return true;
+  }
+
+  public updateMyTradeOffer(offer: P2PTradeOffer): void {
+    if (!this.activeTrade || this.activeTrade.myLocked) return;
+    this.activeTrade.myOffer = {
+      coins: Math.max(0, Math.min(this.coins, Math.floor(offer.coins))),
+      spiritStones: Math.max(0, Math.min(this.rpg.spiritStones, Math.floor(offer.spiritStones))),
+      rodShards: Math.max(0, Math.min(this.rpg.rodShards, Math.floor(offer.rodShards))),
+      secretKeys: Math.max(0, Math.min(this.rpg.secretKeys, Math.floor(offer.secretKeys))),
+      fishItems: offer.fishItems.slice(0, 8),
+      mutantUids: offer.mutantUids.slice(0, 4),
+      mutants: offer.mutants.slice(0, 4),
+    };
+    this.activeTrade.myConfirmed = false;
+    this.activeTrade.peerConfirmed = false;
+    this.emitP2PEvent('trade_offer', { tradeOffer: this.activeTrade.myOffer });
+    this.emitHud(true);
+  }
+
+  public toggleTradeLock(): void {
+    if (!this.activeTrade) return;
+    this.activeTrade.myLocked = !this.activeTrade.myLocked;
+    this.activeTrade.myConfirmed = false;
+    this.activeTrade.peerConfirmed = false;
+    this.activeTrade.statusMessage =
+      this.activeTrade.myLocked && this.activeTrade.peerLocked
+        ? 'Cả hai đã khoá! Hãy nhấn Xác nhận trao đổi.'
+        : this.activeTrade.myLocked
+        ? `Đã khoá! Chờ ${this.activeTrade.peerName} khoá...`
+        : 'Đang chỉnh sửa đề nghị...';
+    this.emitP2PEvent('trade_lock', { tradeLocked: this.activeTrade.myLocked });
+    this.emitHud(true);
+  }
+
+  public confirmTrade(): void {
+    if (!this.activeTrade || !this.activeTrade.myLocked || !this.activeTrade.peerLocked) return;
+    this.activeTrade.myConfirmed = true;
+    this.activeTrade.statusMessage = this.activeTrade.peerConfirmed
+      ? 'Đang hoàn tất trao đổi...'
+      : `Đã xác nhận! Chờ ${this.activeTrade.peerName} xác nhận...`;
+    this.emitP2PEvent('trade_confirm');
+    if (this.activeTrade.peerConfirmed) {
+      this.executeTradeSwap();
+    } else {
+      this.emitHud(true);
+    }
+  }
+
+  public cancelTrade(): void {
+    if (!this.activeTrade) return;
+    this.emitP2PEvent('trade_cancel');
+    this.activeTrade = null;
+    this.showToast('Đã huỷ giao dịch P2P.');
+    this.emitHud(true);
+  }
+
+  private executeTradeSwap(): void {
+    const trade = this.activeTrade;
+    if (!trade) return;
+    const { myOffer, peerOffer } = trade;
+    // Validate local assets atomically before mutating
+    if (
+      myOffer.coins > this.coins ||
+      myOffer.spiritStones > this.rpg.spiritStones ||
+      myOffer.rodShards > this.rpg.rodShards ||
+      myOffer.secretKeys > this.rpg.secretKeys
+    ) {
+      this.activeTrade = null;
+      this.emitP2PEvent('trade_cancel');
+      this.showToast('Giao dịch thất bại: không đủ tài nguyên.');
+      this.emitHud(true);
+      return;
+    }
+    for (const f of myOffer.fishItems) {
+      if ((this.rpg.fishBag[f.speciesId]?.qty ?? 0) < f.qty) {
+        this.activeTrade = null;
+        this.emitP2PEvent('trade_cancel');
+        this.showToast(`Giao dịch thất bại: thiếu ${f.name}.`);
+        this.emitHud(true);
+        return;
+      }
+    }
+
+    // Deduct my offer
+    this.coins -= myOffer.coins;
+    this.rpg.spiritStones -= myOffer.spiritStones;
+    this.rpg.rodShards -= myOffer.rodShards;
+    this.rpg.secretKeys -= myOffer.secretKeys;
+    for (const f of myOffer.fishItems) {
+      const entry = this.rpg.fishBag[f.speciesId];
+      if (entry) {
+        entry.qty -= f.qty;
+        if (entry.qty <= 0) delete this.rpg.fishBag[f.speciesId];
+      }
+    }
+    if (myOffer.mutantUids.length > 0) {
+      this.rpg.mutants = this.rpg.mutants.filter((m) => !myOffer.mutantUids.includes(m.uid));
+    }
+
+    // Grant peer offer
+    this.coins += Math.max(0, Math.floor(peerOffer.coins || 0));
+    this.rpg.spiritStones += Math.max(0, Math.floor(peerOffer.spiritStones || 0));
+    this.rpg.rodShards += Math.max(0, Math.floor(peerOffer.rodShards || 0));
+    this.rpg.secretKeys += Math.max(0, Math.floor(peerOffer.secretKeys || 0));
+    for (const f of peerOffer.fishItems ?? []) {
+      const ex = this.rpg.fishBag[f.speciesId];
+      if (ex) {
+        ex.qty += f.qty;
+        ex.weightKg = Math.max(ex.weightKg, f.weightKg);
+        ex.baseValue = Math.max(ex.baseValue, f.baseValue);
+      } else {
+        this.rpg.fishBag[f.speciesId] = {
+          speciesId: f.speciesId,
+          name: f.name,
+          weightKg: f.weightKg,
+          rarity: f.rarity,
+          biome: f.biome,
+          baseValue: f.baseValue,
+          qty: f.qty,
+        };
+      }
+    }
+    for (const m of peerOffer.mutants ?? []) {
+      if (!this.rpg.mutants.some((x) => x.uid === m.uid)) {
+        this.rpg.mutants.push(m);
+      }
+    }
+
+    this.activeTrade = null;
+    this.audio.playCatch(true);
+    this.persistRpg();
+    this.showToast(`Giao dịch P2P với ${trade.peerName} thành công!`);
+    this.emitHud(true);
   }
 
   private findNearestWaterPoint(cx: number, cy: number, maxRadius: number): { x: number; y: number } | null {
@@ -1845,7 +2254,10 @@ export class FishingWorldEngine {
     clashId: string,
     knotX: number,
     knotY: number,
-    broadcast: boolean
+    broadcast: boolean,
+    stakeStones = 0,
+    isAiOpponent = false,
+    aiMasterId?: string
   ): void {
     const safe = clampBobberToWater(knotX, knotY, knotX, knotY, this.isActiveWaterAt);
     this.fishingPhase = 'rod_clash';
@@ -1867,20 +2279,27 @@ export class FishingWorldEngine {
       opponentPull: 0,
       startedAt: Date.now(),
       backstepBoost: 0,
+      stakeStones: Math.max(0, Math.floor(stakeStones)),
+      isAiOpponent,
+      aiMasterId,
+      aiSkillTimer: 4.5 + Math.random() * 2.5,
     };
     this.pendingClashInvite = null;
     this.spawnRipple(safe.x, safe.y, 1.8, '#ffdf7e');
     this.spawnSplashBurst(safe.x, safe.y, 12, '#ffdf7e');
     this.audio.playBite();
     this.shake = 0.25;
-    this.showToast(`ĐẤU CẦN với ${opponentName}! Giữ/nhấn Space + lùi lại để kéo!`);
-    if (broadcast) {
+    this.showToast(
+      `ĐẤU CẦN với ${opponentName}${stakeStones > 0 ? ` (Cược ${stakeStones} LT)` : ''}! Giữ Space + [Q] phản đòn + lùi chân!`
+    );
+    if (broadcast && !isAiOpponent) {
       this.emitP2PEvent('clash_start', {
         clashId,
         knotX: Number(safe.x.toFixed(2)),
         knotY: Number(safe.y.toFixed(2)),
         clashProgress: 0,
         clashTension: 0.35,
+        stakeStones,
       });
     }
     this.emitHud(true);
@@ -1889,7 +2308,7 @@ export class FishingWorldEngine {
   private endRodClash(winnerRole: 'host' | 'guest' | 'draw', reason: string, broadcast: boolean): void {
     const clash = this.activeClashState;
     if (!clash) return;
-    if (broadcast) {
+    if (broadcast && !clash.isAiOpponent) {
       this.emitP2PEvent('clash_end', {
         clashId: clash.clashId,
         winnerRole,
@@ -1898,25 +2317,47 @@ export class FishingWorldEngine {
         knotY: Number(clash.knotY.toFixed(2)),
       });
     }
+    if (clash.isAiOpponent && clash.aiMasterId) {
+      const ai = this.roamingMasters.find((m) => m.id === clash.aiMasterId);
+      if (ai) {
+        ai.casting = false;
+        ai.aiState = 'strolling';
+        ai.bobberX = undefined;
+        ai.bobberY = undefined;
+        if (winnerRole === 'guest') {
+          this.grantAiMasterXp(ai, 240 + ai.realmIndex * 90);
+          ai.speech = 'Hảo công lực, đa tạ chỉ giáo!';
+          ai.speechTimer = 3.2;
+        } else if (winnerRole === 'host') {
+          ai.speech = 'Bái phục! Tay cần đạo hữu thật lợi hại!';
+          ai.speechTimer = 3.2;
+        }
+      }
+    }
     this.spawnSplashBurst(clash.knotX, clash.knotY, 16, winnerRole === 'draw' ? '#e2f5f2' : '#ffdf7e');
     if (winnerRole === 'draw') {
+      if (clash.stakeStones > 0) this.rpg.spiritStones += clash.stakeStones;
       this.showToast(reason || 'Trận đấu cần kết thúc hoà.');
     } else {
-      const iAmHost = this.p2pRole === 'host';
+      const iAmHost = clash.isAiOpponent || this.p2pRole === 'host';
       const iWon = (winnerRole === 'host' && iAmHost) || (winnerRole === 'guest' && !iAmHost);
       if (iWon) {
         const bonusCoins = 120 + this.rodLevel * 45;
+        const stakeWon = clash.stakeStones > 0 ? clash.stakeStones * 2 : 0;
+        const baseStones = clash.isAiOpponent ? 6 : 8;
         this.coins += bonusCoins;
-        this.rpg.spiritStones += 8;
+        this.rpg.spiritStones += baseStones + stakeWon;
         this.rpg.duelWins += 1;
-        this.grantCultivationXp(260);
+        this.grantCultivationXp(clash.isAiOpponent ? 280 : 320);
         this.audio.playCatch(true);
         this.shake = 0.45;
-        this.showToast(`THẮNG ĐẤU CẦN trước ${clash.opponentName}! +${bonusCoins} xu · +8 linh thạch · +260 Tu Vi!`);
+        this.showToast(
+          `THẮNG ĐẤU CẦN trước ${clash.opponentName}! +${bonusCoins} xu · +${baseStones + stakeWon} linh thạch!`
+        );
       } else {
         this.audio.playSnap();
         this.shake = 0.3;
-        this.showToast(`${clash.opponentName} kéo thắng trận đấu cần! Thử lùi chân & nhấn Space nhanh hơn nhé!`);
+        this.showToast(`${clash.opponentName} kéo thắng! Thử nhấn Space nhanh, [Q] phản đòn & lùi chân nhé!`);
       }
       this.persistRpg();
     }
@@ -1999,14 +2440,19 @@ export class FishingWorldEngine {
     const peerName = String(packet.name ?? 'Bạn câu').slice(0, 24);
     if (packet.type === 'clash_invite') {
       if (!this.activeClashState) {
-        this.pendingClashInvite = { peerId, peerName, receivedAt: now };
+        const stakeStones = Math.max(0, Math.floor(packet.stakeStones ?? 0));
+        this.pendingClashInvite = { peerId, peerName, stakeStones, receivedAt: now };
         this.audio.playBite();
-        this.showToast(`${peerName} thách bạn Đấu Cần! Nhấn Chấp nhận trên màn hình.`);
+        this.showToast(
+          `${peerName} thách bạn Đấu Cần${stakeStones > 0 ? ` (Cược ${stakeStones} LT)` : ''}! Nhấn Nhận trên màn hình.`
+        );
         this.emitHud(true);
       }
     } else if (packet.type === 'clash_accept') {
       if (!this.activeClashState && packet.clashId && typeof packet.knotX === 'number' && typeof packet.knotY === 'number') {
-        this.startRodClash(peerId, peerName, packet.clashId, packet.knotX, packet.knotY, false);
+        const stakeStones = Math.max(0, Math.floor(packet.stakeStones ?? 0));
+        if (stakeStones > 0 && stakeStones <= this.rpg.spiritStones) this.rpg.spiritStones -= stakeStones;
+        this.startRodClash(peerId, peerName, packet.clashId, packet.knotX, packet.knotY, false, stakeStones, false);
       }
     } else if (packet.type === 'clash_decline') {
       this.showToast(`${peerName} tạm từ chối lời mời đấu cần.`);
@@ -2019,11 +2465,28 @@ export class FishingWorldEngine {
         typeof packet.knotY === 'number' &&
         this.clashCooldown <= 0
       ) {
-        this.startRodClash(peerId, peerName, packet.clashId, packet.knotX, packet.knotY, false);
+        const stakeStones = Math.max(0, Math.floor(packet.stakeStones ?? 0));
+        this.startRodClash(peerId, peerName, packet.clashId, packet.knotX, packet.knotY, false, stakeStones, false);
       }
     } else if (packet.type === 'clash_pull') {
       if (this.activeClashState && typeof packet.pullForce === 'number') {
         this.activeClashState.opponentPull = packet.pullForce;
+      }
+    } else if (packet.type === 'clash_skill') {
+      if (this.activeClashState) {
+        const c = this.activeClashState;
+        const skillColor = packet.skillColor ?? '#facc15';
+        const skillLabel = packet.skillName ?? 'Tuyệt Chiêu';
+        if (this.p2pRole === 'host') {
+          c.progressHost = Math.min(0.98, c.progressHost + 0.24);
+          c.tension = Math.min(1, c.tension + 0.24);
+        }
+        c.opponentPull += 1.6;
+        this.applyAnglerDrag(c.knotX, c.knotY, 3.2, 0.25);
+        this.shake = 0.45;
+        this.activeVfx.push({ x: c.knotX, y: c.knotY, color: skillColor, kind: 'lightning', life: 0, maxLife: 0.95, label: skillLabel });
+        this.spawnSplashBurst(c.knotX, c.knotY, 18, skillColor);
+        this.showToast(`${peerName} tung chiêu phản đòn: ${skillLabel}!`);
       }
     } else if (packet.type === 'clash_state') {
       // Host is authoritative for knot position & clashProgress
@@ -2047,6 +2510,56 @@ export class FishingWorldEngine {
     } else if (packet.type === 'clash_end') {
       if (this.activeClashState && (!packet.clashId || packet.clashId === this.activeClashState.clashId)) {
         this.endRodClash(packet.winnerRole ?? 'draw', packet.clashReason ?? 'Trận đấu cần kết thúc.', false);
+      }
+    } else if (packet.type === 'trade_offer') {
+      if (!this.activeTrade) {
+        this.activeTrade = {
+          active: true,
+          peerId,
+          peerName,
+          myOffer: this.makeEmptyTradeOffer(),
+          peerOffer: packet.tradeOffer ?? this.makeEmptyTradeOffer(),
+          myLocked: false,
+          peerLocked: false,
+          myConfirmed: false,
+          peerConfirmed: false,
+          statusMessage: `${peerName} đã mở bàn giao dịch P2P!`,
+        };
+        this.showToast(`${peerName} muốn giao dịch vật phẩm P2P với bạn!`);
+      } else {
+        this.activeTrade.peerOffer = packet.tradeOffer ?? this.makeEmptyTradeOffer();
+        this.activeTrade.myConfirmed = false;
+        this.activeTrade.peerConfirmed = false;
+      }
+      this.emitHud(true);
+    } else if (packet.type === 'trade_lock') {
+      if (this.activeTrade) {
+        this.activeTrade.peerLocked = Boolean(packet.tradeLocked);
+        this.activeTrade.myConfirmed = false;
+        this.activeTrade.peerConfirmed = false;
+        this.activeTrade.statusMessage =
+          this.activeTrade.myLocked && this.activeTrade.peerLocked
+            ? 'Cả hai đã khoá! Hãy nhấn Xác nhận trao đổi.'
+            : this.activeTrade.peerLocked
+            ? `${peerName} đã khoá đề nghị.`
+            : `${peerName} đang chỉnh sửa đề nghị...`;
+        this.emitHud(true);
+      }
+    } else if (packet.type === 'trade_confirm') {
+      if (this.activeTrade && this.activeTrade.myLocked && this.activeTrade.peerLocked) {
+        this.activeTrade.peerConfirmed = true;
+        if (this.activeTrade.myConfirmed) {
+          this.executeTradeSwap();
+        } else {
+          this.activeTrade.statusMessage = `${peerName} đã xác nhận! Chờ bạn bấm Xác nhận.`;
+          this.emitHud(true);
+        }
+      }
+    } else if (packet.type === 'trade_cancel') {
+      if (this.activeTrade) {
+        this.activeTrade = null;
+        this.showToast(`${peerName} đã huỷ giao dịch.`);
+        this.emitHud(true);
       }
     }
   }
@@ -2486,7 +2999,55 @@ export class FishingWorldEngine {
       moving: false,
       catchName: `${record.species.name} (${formatWeightVi(record.weightKg)})`,
     });
+    if (record.isNewBest || record.weightKg > this.sessionBestKg) {
+      this.sessionBestKg = Math.max(this.sessionBestKg, record.weightKg);
+      this.callbacks.onCatchRecord?.(
+        record,
+        this.gen.seed,
+        formatRealmLabel(this.rpg.cultivation),
+        this.rpg.cultivation.realmIndex
+      );
+    }
     this.emitHud(true);
+  }
+
+  private grantAiMasterXp(m: RoamingAiMaster, amount: number): void {
+    m.cultivation.xp += Math.max(0, Math.round(amount));
+    let leveled = false;
+    let safety = 0;
+    while (safety < 8) {
+      const req = getXpRequiredForStage(m.cultivation);
+      if (m.cultivation.xp < req) break;
+      m.cultivation.xp -= req;
+      if (m.cultivation.subStage < 9) {
+        m.cultivation.subStage += 1;
+      } else {
+        m.cultivation.subStage = 1;
+        m.cultivation.realmIndex += 1; // Infinite realm ascension for AI masters too!
+        leveled = true;
+      }
+      safety += 1;
+    }
+    m.realmIndex = m.cultivation.realmIndex;
+    m.rodLevel = Math.min(8, 1 + Math.floor(m.realmIndex / 2));
+    m.title = formatRealmLabel(m.cultivation);
+    if (leveled) {
+      m.breakthroughGlowTimer = 3.2;
+      m.speech = `Đột phá ${m.title}!`;
+      m.speechTimer = 3.6;
+      if (m.layer === this.worldLayer) {
+        this.activeVfx.push({
+          x: m.x,
+          y: m.y,
+          color: '#ffdf7e',
+          kind: 'breakthrough',
+          life: 0,
+          maxLife: 1.5,
+          label: `${m.name} đột phá!`,
+        });
+        this.spawnRipple(m.x, m.y, 2.4, '#ffdf7e');
+      }
+    }
   }
 
   // --- Main Loop ---
@@ -2561,14 +3122,14 @@ export class FishingWorldEngine {
       this.fishingPhase === 'rod_clash';
 
     if (canMove) {
-      let mx = 0;
-      let my = 0;
+      let mx = this.virtualMoveX;
+      let my = this.virtualMoveY;
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) my -= 1;
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) my += 1;
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) mx -= 1;
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) mx += 1;
 
-      if (mx !== 0 || my !== 0) {
+      if (Math.abs(mx) > 0.08 || Math.abs(my) > 0.08) {
         const len = Math.hypot(mx, my);
         mx /= len;
         my /= len;
@@ -2721,13 +3282,81 @@ export class FishingWorldEngine {
       }
     }
 
-    // Smart AI Masters brain: ambient fishing cycle, co-op assisting, speech bubbles, and strolling
+    // Campfire lifetime & cozy ambient sparks
+    if (this.campfire) {
+      this.campfire.remainingSec -= dt;
+      if (this.campfire.layer === this.worldLayer && Math.random() < dt * 4.5) {
+        this.spawnSplashBurst(this.campfire.x, this.campfire.y - 0.15, 1, Math.random() < 0.5 ? '#fb923c' : '#fde047');
+      }
+      if (this.campfire.remainingSec <= 0) {
+        this.campfire = null;
+      }
+    }
+
+    // Smart AI Masters brain: ambient fishing cycle, infinite cultivation, AI-vs-AI Rod Tug-of-War, co-op assisting
     if (this.raidAssistCooldown > 0) this.raidAssistCooldown = Math.max(0, this.raidAssistCooldown - dt);
     const isReelingBoss = this.fishingPhase === 'reeling' && Boolean(this.activeFish?.isRaidBoss);
     for (const m of this.roamingMasters) {
       if (m.speechTimer > 0) {
         m.speechTimer -= dt;
         if (m.speechTimer <= 0) m.speech = null;
+      }
+      if (m.breakthroughGlowTimer && m.breakthroughGlowTimer > 0) {
+        m.breakthroughGlowTimer = Math.max(0, m.breakthroughGlowTimer - dt);
+      }
+      if (m.aiClashCooldown && m.aiClashCooldown > 0) {
+        m.aiClashCooldown = Math.max(0, m.aiClashCooldown - dt);
+      }
+
+      // Skip AI currently clashing with local player (handled by updateRodClash)
+      if (this.activeClashState?.isAiOpponent && this.activeClashState.aiMasterId === m.id) {
+        continue;
+      }
+
+      // Live AI-vs-AI Rod Tug-of-War Clash!
+      if (m.aiState === 'clashing' && m.aiClashPartnerId) {
+        const partner = this.roamingMasters.find((p) => p.id === m.aiClashPartnerId);
+        if (!partner || partner.aiState !== 'clashing') {
+          m.aiState = 'strolling';
+          m.aiClashPartnerId = undefined;
+          continue;
+        }
+        // Only the lower-id AI updates the shared clash state to avoid double-ticking
+        if (m.id < partner.id) {
+          m.aiClashTimer = (m.aiClashTimer ?? 8) - dt;
+          const mStr = 1 + m.realmIndex * 0.15 + Math.random() * 1.4;
+          const pStr = 1 + partner.realmIndex * 0.15 + Math.random() * 1.4;
+          m.aiClashBalance = Math.max(-1, Math.min(1, (m.aiClashBalance ?? 0) + (mStr - pStr) * dt * 0.35));
+          const t = ((m.aiClashBalance ?? 0) + 1) * 0.5;
+          const kx = partner.x + (m.x - partner.x) * (0.25 + t * 0.5);
+          const ky = partner.y + (m.y - partner.y) * (0.25 + t * 0.5);
+          m.aiClashKnotX = kx;
+          m.aiClashKnotY = ky;
+          partner.aiClashKnotX = kx;
+          partner.aiClashKnotY = ky;
+          if (m.layer === this.worldLayer && Math.random() < dt * 5) {
+            this.spawnSplashBurst(kx, ky, 2, '#ffdf7e');
+            this.spawnRipple(kx, ky, 0.85, '#ffdf7e');
+          }
+          if ((m.aiClashTimer ?? 0) <= 0 || Math.abs(m.aiClashBalance ?? 0) >= 0.96) {
+            const winner = (m.aiClashBalance ?? 0) >= 0 ? m : partner;
+            const loser = winner === m ? partner : m;
+            this.grantAiMasterXp(winner, 260 + winner.realmIndex * 110);
+            winner.speech = `Thắng đấu cần ${loser.name}!`;
+            winner.speechTimer = 3.2;
+            loser.speech = 'Hảo công lực!';
+            loser.speechTimer = 2.6;
+            for (const x of [m, partner]) {
+              x.aiState = 'strolling';
+              x.casting = false;
+              x.bobberX = undefined;
+              x.bobberY = undefined;
+              x.aiClashPartnerId = undefined;
+              x.aiClashCooldown = 28 + Math.random() * 20;
+            }
+          }
+        }
+        continue;
       }
 
       if (m.assistActive) {
@@ -2789,8 +3418,12 @@ export class FishingWorldEngine {
             m.aiState = 'fishing';
             m.catchesCount += 1;
             const kg = 0.8 + Math.random() * (m.realmIndex * 2.4 + 4.5);
-            m.speech = `+${formatWeightVi(kg)}!`;
-            m.speechTimer = 2.4;
+            const gainedXp = Math.round(65 + kg * 18 + m.realmIndex * 35);
+            this.grantAiMasterXp(m, gainedXp);
+            if (!m.speech) {
+              m.speech = `+${formatWeightVi(kg)}!`;
+              m.speechTimer = 2.4;
+            }
             m.fishTimer = 5.5 + Math.random() * 4.5;
             if (m.layer === this.worldLayer && m.bobberX !== undefined && m.bobberY !== undefined) {
               this.spawnSplashBurst(m.bobberX, m.bobberY, 6, '#e2f5f2');
@@ -2850,6 +3483,45 @@ export class FishingWorldEngine {
             m.fishTimer = 4.5 + Math.random() * 4.5;
             m.moveTimer = 14 + Math.random() * 12;
             break;
+          }
+        }
+      }
+    }
+
+    // Periodically pair two nearby roaming AI masters into a live AI-vs-AI Rod Tug-of-War!
+    if (Math.random() < dt * 0.45) {
+      for (let i = 0; i < this.roamingMasters.length; i++) {
+        const a = this.roamingMasters[i];
+        if (a.layer === 'city' || a.aiState === 'clashing' || a.assistActive || (a.aiClashCooldown ?? 0) > 0) continue;
+        if (this.activeClashState?.aiMasterId === a.id) continue;
+        for (let j = i + 1; j < this.roamingMasters.length; j++) {
+          const b = this.roamingMasters[j];
+          if (b.layer !== a.layer || b.aiState === 'clashing' || b.assistActive || (b.aiClashCooldown ?? 0) > 0) continue;
+          if (this.activeClashState?.aiMasterId === b.id) continue;
+          if (Math.hypot(a.x - b.x, a.y - b.y) <= 11.5) {
+            const mx = (a.x + b.x) * 0.5;
+            const my = (a.y + b.y) * 0.5;
+            const aiGen = a.layer === 'ocean' ? this.cityGen : this.gen;
+            const w = aiGen.findNearbyWaterTarget(mx, my, 'down', 6.5);
+            if (w && isWaterTile(aiGen.getTileAt(Math.floor(w.x), Math.floor(w.y)).kind)) {
+              a.aiState = 'clashing';
+              b.aiState = 'clashing';
+              a.casting = true;
+              b.casting = true;
+              a.aiClashPartnerId = b.id;
+              b.aiClashPartnerId = a.id;
+              a.aiClashKnotX = w.x;
+              a.aiClashKnotY = w.y;
+              b.aiClashKnotX = w.x;
+              b.aiClashKnotY = w.y;
+              a.aiClashTimer = 8.5 + Math.random() * 4.5;
+              a.aiClashBalance = 0;
+              a.speech = `Đấu cần nào ${b.name}!`;
+              a.speechTimer = 2.6;
+              b.speech = 'Tới luôn!';
+              b.speechTimer = 2.4;
+              break;
+            }
           }
         }
       }
@@ -3266,9 +3938,17 @@ export class FishingWorldEngine {
           const midX = (this.bobberX + peer.renderBobberX) * 0.5;
           const midY = (this.bobberY + peer.renderBobberY) * 0.5;
           const clashId = `c_${Date.now().toString(36)}`;
-          this.startRodClash(peer.id, peer.name, clashId, midX, midY, true);
+          this.startRodClash(peer.id, peer.name, clashId, midX, midY, true, 0, false);
           return;
         }
+      }
+    }
+    // Also trigger live AI-vs-Player rod tug-of-war if player casts right on an AI's bobber!
+    for (const m of this.roamingMasters) {
+      if (m.layer !== this.worldLayer || !m.casting || m.aiState === 'clashing' || m.bobberX === undefined || m.bobberY === undefined) continue;
+      if (Math.hypot(m.bobberX - this.bobberX, m.bobberY - this.bobberY) <= 2.2) {
+        this.startAiRodClash(m.id, 0);
+        return;
       }
     }
   }
@@ -3276,11 +3956,19 @@ export class FishingWorldEngine {
   private updateRodClash(dt: number): void {
     const clash = this.activeClashState;
     if (!clash) return;
-    const opp = this.remotePeers.get(clash.opponentId);
-    if (!opp) {
+    const aiOpp = clash.isAiOpponent && clash.aiMasterId ? this.roamingMasters.find((m) => m.id === clash.aiMasterId) : null;
+    const opp = !clash.isAiOpponent ? this.remotePeers.get(clash.opponentId) : null;
+    if (!clash.isAiOpponent && !opp) {
       this.endRodClash('draw', 'Bạn câu đã ngắt kết nối.', false);
       return;
     }
+    if (clash.isAiOpponent && !aiOpp) {
+      this.endRodClash('draw', 'Cao thủ AI đã rời khỏi bờ hồ.', false);
+      return;
+    }
+
+    const oppX = clash.isAiOpponent ? (aiOpp?.x ?? clash.knotX) : (opp?.renderX ?? clash.knotX);
+    const oppY = clash.isAiOpponent ? (aiOpp?.y ?? clash.knotY) : (opp?.renderY ?? clash.knotY);
 
     // Decay tap rhythm surge
     this.clashTapBoost = Math.max(0, this.clashTapBoost - dt * 1.45);
@@ -3291,6 +3979,30 @@ export class FishingWorldEngine {
     const inputMult = this.actionHeld ? 1.0 : 0.22;
     const moveLeverage = 1 + clash.backstepBoost * 0.45;
     clash.localPull = baseStr * (inputMult + this.clashTapBoost * 0.55) * moveLeverage;
+
+    // AI Opponent dynamic pulling & counter-skill!
+    if (clash.isAiOpponent && aiOpp) {
+      const aiBase = 1 + aiOpp.realmIndex * 0.16 + aiOpp.rodLevel * 0.12;
+      const rhythm = 0.72 + Math.abs(Math.sin(this.elapsed * 4.5 + aiOpp.realmIndex)) * 0.65;
+      clash.opponentPull = aiBase * rhythm;
+      clash.aiSkillTimer -= dt;
+      if (clash.aiSkillTimer <= 0) {
+        clash.aiSkillTimer = 4.6 + Math.random() * 2.8;
+        clash.opponentPull += 1.45;
+        clash.progressHost = Math.min(0.95, clash.progressHost + 0.14);
+        this.applyAnglerDrag(clash.knotX, clash.knotY, 2.8, 0.22);
+        this.shake = 0.36;
+        aiOpp.speech = 'Tuyệt chiêu giật cần!';
+        aiOpp.speechTimer = 2.0;
+        this.activeVfx.push({ x: clash.knotX, y: clash.knotY, color: aiOpp.color, kind: 'lightning', life: 0, maxLife: 0.85, label: 'AI Phản Đòn' });
+        this.spawnSplashBurst(clash.knotX, clash.knotY, 14, aiOpp.color);
+      }
+      aiOpp.facing = Math.abs(clash.knotX - aiOpp.x) > Math.abs(clash.knotY - aiOpp.y)
+        ? (clash.knotX >= aiOpp.x ? 'right' : 'left')
+        : (clash.knotY >= aiOpp.y ? 'down' : 'up');
+      aiOpp.bobberX = clash.knotX;
+      aiOpp.bobberY = clash.knotY;
+    }
 
     // Face the contested knot
     const dxK = clash.knotX - this.playerX;
@@ -3307,49 +4019,51 @@ export class FishingWorldEngine {
       this.applyAnglerDrag(clash.knotX, clash.knotY, Math.min(2.6, 0.55 + pullDiff * 0.85), dt);
     }
 
-    // Host reconciles shared contested knot & authoritative winner
-    const iAmHost = this.p2pRole === 'host';
+    // Host (or local AI duel) reconciles shared contested knot & authoritative winner
+    const iAmHost = clash.isAiOpponent || this.p2pRole === 'host';
     if (iAmHost) {
       const oppPull = Math.max(0.1, clash.opponentPull);
       const netHost = clash.localPull - oppPull; // >0 = host winning (progressHost -> -1)
       clash.progressHost = Math.max(-1, Math.min(1, clash.progressHost - netHost * dt * 0.34));
       clash.tension = Math.min(1, Math.max(0.28, (clash.localPull + oppPull) / 6.5));
 
-      const hostDist = Math.hypot(this.playerX - opp.renderX, this.playerY - opp.renderY) || 1;
+      const hostDist = Math.hypot(this.playerX - oppX, this.playerY - oppY) || 1;
       const t = (clash.progressHost + 1) * 0.5; // 0 = near host, 1 = near guest
-      const targetX = this.playerX + (opp.renderX - this.playerX) * (0.18 + t * 0.64);
-      const targetY = this.playerY + (opp.renderY - this.playerY) * (0.18 + t * 0.64);
+      const targetX = this.playerX + (oppX - this.playerX) * (0.18 + t * 0.64);
+      const targetY = this.playerY + (oppY - this.playerY) * (0.18 + t * 0.64);
       const clamped = clampBobberToWater(clash.knotX, clash.knotY, targetX, targetY, this.isActiveWaterAt);
       clash.knotX = clamped.x;
       clash.knotY = clamped.y;
       this.bobberX = clash.knotX;
       this.bobberY = clash.knotY;
 
-      if (hostDist > 24) {
-        this.endRodClash('draw', 'Hai người đứng quá xa nhau, dây đã tuột.', true);
+      if (hostDist > 26) {
+        this.endRodClash('draw', 'Hai người đứng quá xa nhau, dây đã tuột.', !clash.isAiOpponent);
         return;
       }
 
       if (clash.progressHost <= -0.98) {
-        this.endRodClash('host', `${this.localPlayerName} kéo thắng!`, true);
+        this.endRodClash('host', `${this.localPlayerName} kéo thắng!`, !clash.isAiOpponent);
         return;
       }
       if (clash.progressHost >= 0.98) {
-        this.endRodClash('guest', `${clash.opponentName} kéo thắng!`, true);
+        this.endRodClash('guest', `${clash.opponentName} kéo thắng!`, !clash.isAiOpponent);
         return;
       }
 
-      this.clashEmitTimer += dt;
-      if (this.clashEmitTimer >= 0.04) {
-        this.clashEmitTimer = 0;
-        this.emitP2PEvent('clash_state', {
-          clashId: clash.clashId,
-          knotX: Number(clash.knotX.toFixed(2)),
-          knotY: Number(clash.knotY.toFixed(2)),
-          clashProgress: Number(clash.progressHost.toFixed(3)),
-          clashTension: Number(clash.tension.toFixed(2)),
-          pullForce: Number(clash.localPull.toFixed(2)),
-        });
+      if (!clash.isAiOpponent) {
+        this.clashEmitTimer += dt;
+        if (this.clashEmitTimer >= 0.04) {
+          this.clashEmitTimer = 0;
+          this.emitP2PEvent('clash_state', {
+            clashId: clash.clashId,
+            knotX: Number(clash.knotX.toFixed(2)),
+            knotY: Number(clash.knotY.toFixed(2)),
+            clashProgress: Number(clash.progressHost.toFixed(3)),
+            clashTension: Number(clash.tension.toFixed(2)),
+            pullForce: Number(clash.localPull.toFixed(2)),
+          });
+        }
       }
     } else {
       // Guest immediately streams pull inputs to Host
@@ -3363,10 +4077,10 @@ export class FishingWorldEngine {
       }
     }
 
-    // Water spray & ripple around contested knot
-    if (this.actionHeld && Math.random() < dt * 9) {
-      this.spawnSplashBurst(clash.knotX, clash.knotY, 2, '#ffdf7e');
-      this.spawnRipple(clash.knotX, clash.knotY, 0.95, '#ffdf7e');
+    // Water spray & electric sparks around contested knot
+    if ((this.actionHeld || clash.tension > 0.72) && Math.random() < dt * 10) {
+      this.spawnSplashBurst(clash.knotX, clash.knotY, 2, clash.tension > 0.72 ? '#fde047' : '#ffdf7e');
+      this.spawnRipple(clash.knotX, clash.knotY, 0.95, clash.tension > 0.72 ? '#fef08a' : '#ffdf7e');
     }
     this.reelTickTimer -= dt;
     if (this.reelTickTimer <= 0) {
@@ -3598,7 +4312,7 @@ export class FishingWorldEngine {
       activeClash: this.activeClashState
         ? (() => {
             const c = this.activeClashState;
-            const localProgress = this.p2pRole === 'guest' ? -c.progressHost : c.progressHost;
+            const localProgress = !c.isAiOpponent && this.p2pRole === 'guest' ? -c.progressHost : c.progressHost;
             return {
               clashId: c.clashId,
               opponentId: c.opponentId,
@@ -3609,12 +4323,29 @@ export class FishingWorldEngine {
               opponentPullDisplay: c.opponentPull.toFixed(1),
               isBeingDragged: this.isBeingDragged,
               distanceToKnot: Number(Math.hypot(this.playerX - c.knotX, this.playerY - c.knotY).toFixed(1)),
+              stakeStones: c.stakeStones,
+              isAiOpponent: c.isAiOpponent,
+              skillCooldown: this.skillCooldown,
+              skillName: getSkillForPath(this.rpg.cultivation.pathId).name,
             };
           })()
         : null,
       isBeingDragged: this.isBeingDragged,
       nearPeer: this.findNearestPeer(),
       pendingClashInvite: this.pendingClashInvite,
+      campfire: this.campfire ? { ...this.campfire } : null,
+      aiMastersSummary: this.roamingMasters.map((m) => ({
+        id: m.id,
+        name: m.name,
+        realmLabel: formatRealmLabel(m.cultivation),
+        realmIndex: m.cultivation.realmIndex,
+        color: m.color,
+        x: m.x,
+        y: m.y,
+        layer: m.layer,
+        clashing: m.aiState === 'clashing',
+      })),
+      activeTrade: this.activeTrade ? { ...this.activeTrade } : null,
     });
   }
 
@@ -3779,36 +4510,100 @@ export class FishingWorldEngine {
       });
     }
 
-    // Roaming AI Masters in current world layer (verified water bobber + smart speech + co-op raid assist line!)
+    // Cozy Outdoor Campfire on current layer
+    if (this.campfire && this.campfire.layer === this.worldLayer) {
+      const cf = this.campfire;
+      drawItems.push({
+        y: cf.y,
+        draw: () => {
+          const [fx, fy] = this.worldToScreen(cf.x, cf.y, shakeX, shakeY);
+          const flicker = 0.85 + Math.sin(this.elapsed * 14) * 0.15;
+          ctx.drawImage(this.lanternGlowCanvas, Math.floor(fx - 95 * flicker), Math.floor(fy - 95 * flicker), Math.floor(190 * flicker), Math.floor(190 * flicker));
+          // Stone ring + crossed logs
+          ctx.fillStyle = '#4e4842';
+          ctx.beginPath();
+          ctx.ellipse(fx, fy + 4, 18, 10, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#5c3a21';
+          ctx.fillRect(Math.floor(fx - 12), Math.floor(fy - 2), 24, 6);
+          ctx.fillStyle = '#3d2514';
+          ctx.fillRect(Math.floor(fx - 10), Math.floor(fy + 3), 20, 5);
+          // Pixel flames
+          const fH = 12 + Math.sin(this.elapsed * 18) * 3;
+          ctx.fillStyle = '#ea580c';
+          ctx.fillRect(Math.floor(fx - 7), Math.floor(fy - fH), 14, fH + 2);
+          ctx.fillStyle = '#facc15';
+          ctx.fillRect(Math.floor(fx - 4), Math.floor(fy - fH + 4), 8, fH - 2);
+          ctx.fillStyle = '#fef9c3';
+          ctx.fillRect(Math.floor(fx - 2), Math.floor(fy - 4), 4, 5);
+        },
+      });
+    }
+
+    // Roaming AI Masters in current world layer (verified water bobber + smart speech + breakthrough aura + AI-vs-AI clash!)
     for (const m of this.roamingMasters) {
       if (m.layer !== this.worldLayer) continue;
       const isAssistingPlayer = m.assistActive && this.fishingPhase === 'reeling';
+      const isClashingPlayer = Boolean(this.activeClashState?.isAiOpponent && this.activeClashState.aiMasterId === m.id);
+      const isAiClashing = m.aiState === 'clashing' && m.aiClashKnotX !== undefined && m.aiClashKnotY !== undefined;
       const validBobber =
         isAssistingPlayer ||
+        isClashingPlayer ||
+        isAiClashing ||
         (m.casting &&
           m.bobberX !== undefined &&
           m.bobberY !== undefined &&
           isWaterTile(this.getActiveTileAt(Math.floor(m.bobberX), Math.floor(m.bobberY)).kind));
-      const bx = isAssistingPlayer ? this.bobberX : (m.bobberX as number);
-      const by = isAssistingPlayer ? this.bobberY : (m.bobberY as number);
+      const bx = isClashingPlayer && this.activeClashState
+        ? this.activeClashState.knotX
+        : isAiClashing
+        ? (m.aiClashKnotX as number)
+        : isAssistingPlayer
+        ? this.bobberX
+        : (m.bobberX as number);
+      const by = isClashingPlayer && this.activeClashState
+        ? this.activeClashState.knotY
+        : isAiClashing
+        ? (m.aiClashKnotY as number)
+        : isAssistingPlayer
+        ? this.bobberY
+        : (m.bobberY as number);
       drawItems.push({
         y: m.y,
-        draw: () =>
+        draw: () => {
+          if (m.breakthroughGlowTimer && m.breakthroughGlowTimer > 0) {
+            const [ax, ay] = this.worldToScreen(m.x, m.y, shakeX, shakeY);
+            const pulse = 1 + Math.sin(this.elapsed * 9) * 0.14;
+            ctx.strokeStyle = 'rgba(255, 223, 126, 0.9)';
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.ellipse(ax, ay + 6, 26 * pulse, 12 * pulse, 0, 0, Math.PI * 2);
+            ctx.stroke();
+          }
           this.drawAngler(
             m.x,
             m.y,
             m.facing,
-            !m.casting && !isAssistingPlayer && Math.hypot(m.targetX - m.x, m.targetY - m.y) > 0.2,
+            !m.casting && !isAssistingPlayer && !isAiClashing && Math.hypot(m.targetX - m.x, m.targetY - m.y) > 0.2,
             (m.realmIndex % 3) + 1,
-            m.name,
-            isAssistingPlayer ? 'reeling' : validBobber ? (m.aiState === 'fighting' ? 'reeling' : 'waiting') : 'idle',
+            `${m.name}`,
+            isClashingPlayer || isAiClashing
+              ? 'rod_clash'
+              : isAssistingPlayer
+              ? 'reeling'
+              : validBobber
+              ? m.aiState === 'fighting'
+                ? 'reeling'
+                : 'waiting'
+              : 'idle',
             validBobber ? bx : m.x,
             validBobber ? by : m.y,
             m.speech,
             shakeX,
             shakeY,
             false
-          ),
+          );
+        },
       });
     }
 
@@ -4484,6 +5279,23 @@ export class FishingWorldEngine {
         const midY = (tipY + by) / 2 + (phase === 'reeling' || phase === 'rod_clash' ? 0 : 12) - castArc * 0.6;
         ctx.quadraticCurveTo(midX, midY, bx, by + bobDip - castArc);
         ctx.stroke();
+
+        // Electric lightning arc sparks along high-tension tug-of-war clash lines!
+        if (phase === 'rod_clash' && (this.activeClashState?.tension ?? 0.65) > 0.62) {
+          ctx.strokeStyle = 'rgba(255, 252, 180, 0.9)';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(tipX, tipY);
+          const steps = 6;
+          for (let s = 1; s < steps; s++) {
+            const frac = s / steps;
+            const lx = tipX + (bx - tipX) * frac + (Math.random() - 0.5) * 14;
+            const ly = tipY + (by + bobDip - tipY) * frac + (Math.random() - 0.5) * 14;
+            ctx.lineTo(lx, ly);
+          }
+          ctx.lineTo(bx, by + bobDip);
+          ctx.stroke();
+        }
 
         // Bobber cork float or glowing clash knot
         const byFinal = by + bobDip - castArc;

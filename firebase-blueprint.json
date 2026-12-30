@@ -1,0 +1,242 @@
+{
+  "entities": {
+    "SaveSlot": {
+      "title": "SaveSlot",
+      "description": "Một ô lưu tiến trình thế giới câu cá của người chơi (tối đa 3 ô: slot-1, slot-2, slot-3).",
+      "type": "object",
+      "properties": {
+        "slotId": {
+          "type": "string",
+          "enum": ["slot-1", "slot-2", "slot-3"],
+          "description": "Mã ô lưu cố định (1 đến 3)."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase của chủ sở hữu."
+        },
+        "worldSeed": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[A-Za-z0-9\\-_]+$",
+          "description": "Seed sinh thế giới vô hạn."
+        },
+        "worldName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Tên gợi nhớ cho thế giới đã lưu."
+        },
+        "playerX": {
+          "type": "number",
+          "description": "Toạ độ X (đơn vị tile) của nhân vật."
+        },
+        "playerY": {
+          "type": "number",
+          "description": "Toạ độ Y (đơn vị tile) của nhân vật."
+        },
+        "facing": {
+          "type": "string",
+          "enum": ["up", "down", "left", "right"],
+          "description": "Hướng nhìn hiện tại của nhân vật."
+        },
+        "coins": {
+          "type": "number",
+          "description": "Số xu tích luỹ từ việc câu cá."
+        },
+        "rodLevel": {
+          "type": "number",
+          "description": "Cấp cần câu hiện tại (1 đến 8)."
+        },
+        "totalCaught": {
+          "type": "number",
+          "description": "Tổng số cá đã câu được."
+        },
+        "timeOfDay": {
+          "type": "number",
+          "description": "Thời gian trong ngày (0 đến 1)."
+        },
+        "caughtCounts": {
+          "type": "object",
+          "description": "Bản đồ số lượng cá câu được theo từng mã loài (tối đa 150 loài)."
+        },
+        "bestWeights": {
+          "type": "object",
+          "description": "Bản đồ kỷ lục cân nặng (kg) theo từng mã loài (tối đa 150 loài)."
+        },
+        "blob": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "Chuỗi nén v2 base-36 chứa toàn bộ seed, vị trí, 122 loài cá và tiến trình công pháp (< 1 KiB -> 1 lượt ghi)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm tạo ô lưu (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm cập nhật gần nhất (server timestamp)."
+        }
+      },
+      "required": [
+        "slotId",
+        "ownerId",
+        "worldSeed",
+        "worldName",
+        "playerX",
+        "playerY",
+        "facing",
+        "coins",
+        "rodLevel",
+        "totalCaught",
+        "timeOfDay",
+        "caughtCounts",
+        "bestWeights",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "P2PRoom": {
+      "title": "P2PRoom",
+      "description": "Phòng tín hiệu WebRTC P2P để hai người chơi câu cá chung trong cùng một thế giới theo seed.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Mã phòng ngắn để bạn bè nhập tham gia."
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID người tạo phòng."
+        },
+        "hostName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 36,
+          "description": "Tên hiển thị của chủ phòng."
+        },
+        "worldSeed": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[A-Za-z0-9\\-_]+$",
+          "description": "Seed thế giới chung của phòng."
+        },
+        "guestUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID người tham gia (rỗng nếu chưa có ai)."
+        },
+        "guestName": {
+          "type": "string",
+          "maxLength": 36,
+          "description": "Tên hiển thị của người tham gia."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "connected", "closed"],
+          "description": "Trạng thái phòng P2P."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm tạo phòng (server timestamp)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm cập nhật gần nhất (server timestamp)."
+        }
+      },
+      "required": [
+        "roomId",
+        "hostUid",
+        "hostName",
+        "worldSeed",
+        "guestUid",
+        "guestName",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "P2PSignal": {
+      "title": "P2PSignal",
+      "description": "Thông điệp trao đổi tín hiệu WebRTC (SDP offer/answer hoặc ICE candidate) giữa chủ phòng và khách.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Mã phòng chứa tín hiệu."
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID người gửi tín hiệu."
+        },
+        "targetUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID người nhận tín hiệu."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["offer", "answer", "ice"],
+          "description": "Loại gói tín hiệu WebRTC."
+        },
+        "payload": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12000,
+          "description": "Nội dung SDP/ICE dạng chuỗi có giới hạn kích thước."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm gửi tín hiệu (server timestamp)."
+        }
+      },
+      "required": [
+        "roomId",
+        "senderUid",
+        "targetUid",
+        "kind",
+        "payload",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/saves/{slotId}": {
+      "schema": { "$ref": "#/entities/SaveSlot" },
+      "description": "3 ô lưu tiến trình thế giới theo seed của riêng từng người dùng."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/P2PRoom" },
+      "description": "Thông tin phòng P2P WebRTC cho phép chia sẻ mã phòng và seed thế giới."
+    },
+    "/rooms/{roomId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/P2PSignal" },
+      "description": "Tín hiệu kết nối WebRTC (offer, answer, ICE) giữa hai người chơi trong cùng phòng."
+    }
+  }
+}

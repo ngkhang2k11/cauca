@@ -1,0 +1,3460 @@
+import { FishingAudio } from './audio';
+import {
+  BOAT_TIERS,
+  FOOD_ITEMS,
+  TREASURE_MAPS,
+  createInitialRpgState,
+  getBoatTier,
+  getMarketMultiplier,
+  loadRpgState,
+  saveRpgState,
+} from './citySystems';
+import {
+  advanceCultivation,
+  canBreakthrough,
+  computePlayerPower,
+  formatBigNumber,
+  formatRealmLabel,
+  getCultivationPath,
+  getRadiationLakePower,
+  getXpRequiredForStage,
+} from './cultivation';
+import { BIOME_LABELS, ROD_TIERS, getRodTier } from './fishCatalog';
+import {
+  buildCatchRecord,
+  clampBobberToWater,
+  computeBiteDelaySeconds,
+  computeCastDistance,
+  computeFishPowerValue,
+  rollFishForHabitat,
+  stepReelSimulation,
+} from './fishingLogic';
+import { getSpriteAtlas, type SpriteAtlas } from './sprites';
+import {
+  PET_COMPANIONS,
+  breedMutantFish,
+  computePondPassiveStones,
+  createAuctionSession,
+  createDuelState,
+  createRoamingAiMasters,
+  createTribulation,
+  fishBagEntryToPondSlot,
+  getLiveBaitBonus,
+  getPetById,
+  getSkillForPath,
+  getWeatherDef,
+  pickAiCoachTip,
+  pickNextWeather,
+  rollFishSkillCast,
+  rollRelicLoot,
+  tickAuctionLots,
+  tickDuelState,
+} from './advancedSystems';
+import {
+  TOURNAMENT_TIERS,
+  computeFishContestScore,
+  recordPlayerContestCatch,
+  startTournamentSession,
+  tickTournamentState,
+} from './tournament';
+import type {
+  ActiveTournamentState,
+  AuctionLot,
+  BiomeKind,
+  CatchRecord,
+  CultivationPathId,
+  DuelState,
+  Facing,
+  FishingPhase,
+  FishSkillCast,
+  FishSpecies,
+  GameScreenState,
+  HabitatKind,
+  HudSnapshot,
+  RelicLootRecord,
+  RemotePeerState,
+  RoamingAiMaster,
+  RpgState,
+  SaveSlotData,
+  TournamentTier,
+  TribulationState,
+  WeatherKind,
+  WorldLayer,
+  WorldProp,
+} from './types';
+import {
+  CHUNK_SIZE,
+  CaveWorldGenerator,
+  CityWorldGenerator,
+  RadiationWorldGenerator,
+  SPAWN_POINT,
+  SeededWorldGenerator,
+  TILE_PX,
+  isWaterTile,
+} from './worldGen';
+import type { PeerSyncPacket } from '../services/p2p';
+
+interface Ripple {
+  active: boolean;
+  x: number;
+  y: number;
+  r: number;
+  maxR: number;
+  alpha: number;
+  color: string;
+}
+
+interface SkillVfx {
+  x: number;
+  y: number;
+  color: string;
+  kind: 'vortex' | 'vines' | 'fire' | 'frost' | 'lightning' | 'sword' | 'titan' | 'shadow' | 'star' | 'void' | 'fish_cast' | 'breakthrough';
+  life: number;
+  maxLife: number;
+  label?: string;
+}
+
+interface AmbientFishShadow {
+  x: number;
+  y: number;
+  angle: number;
+  speed: number;
+  scale: number;
+  turnTimer: number;
+  phase: number;
+}
+
+interface Particle {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+  size: number;
+  color: string;
+  kind: 'splash' | 'leaf' | 'firefly';
+}
+
+export interface EngineCallbacks {
+  onHudUpdate: (snapshot: HudSnapshot) => void;
+  onEmitPeerPacket: (packet: PeerSyncPacket) => void;
+  onRequestSaveModal?: () => void;
+  onRequestPauseToggle?: () => void;
+  onOpenCityTab?: (tab: 'shop' | 'inn' | 'market' | 'maps' | 'quests' | 'cultivation' | 'radiation') => void;
+  onOpenTournamentModal?: () => void;
+  onOpenSanctuaryTab?: (tab: 'pond' | 'relics' | 'auction' | 'arena') => void;
+}
+
+const ZOOM = 3; // crisp 16x16 pixel art rendered at 48x48 screen pixels
+const TILE_SCREEN = TILE_PX * ZOOM;
+
+export class FishingWorldEngine {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private atlas: SpriteAtlas;
+  private audio = new FishingAudio();
+  private callbacks: EngineCallbacks;
+  private resizeObserver: ResizeObserver | null = null;
+
+  private gen: SeededWorldGenerator;
+  private activeCave: CaveWorldGenerator | null = null;
+  private cityGen: CityWorldGenerator;
+  private activeRadGen: RadiationWorldGenerator | null = null;
+  private worldLayer: WorldLayer = 'surface';
+  private returnSurfacePos = { x: SPAWN_POINT.x, y: SPAWN_POINT.y };
+  private caveBakedChunks = new Map<
+    string,
+    {
+      canvas: HTMLCanvasElement;
+      waterTiles: { tx: number; ty: number; lx: number; ly: number; isStream: boolean; flowX: number; flowY: number; variant: number }[];
+    }
+  >();
+  private cityBakedChunks = new Map<
+    string,
+    {
+      canvas: HTMLCanvasElement;
+      waterTiles: { tx: number; ty: number; lx: number; ly: number; isStream: boolean; flowX: number; flowY: number; variant: number }[];
+    }
+  >();
+  private radBakedChunks = new Map<
+    string,
+    {
+      canvas: HTMLCanvasElement;
+      waterTiles: { tx: number; ty: number; lx: number; ly: number; isStream: boolean; flowX: number; flowY: number; variant: number }[];
+    }
+  >();
+  private rpg: RpgState = createInitialRpgState();
+  private activeTournament: ActiveTournamentState | null = null;
+  private tournamentTickAccum = 0;
+  // Advanced unique systems
+  private weather: WeatherKind = 'clear';
+  private weatherTimer = 75;
+  private skillCooldown = 0;
+  private fishStunTimer = 0;
+  private fishSkillCast: FishSkillCast | null = null;
+  private lastRelic: RelicLootRecord | null = null;
+  private secretRealmSec = 0;
+  private tribulation: TribulationState | null = null;
+  private tribBoltSpawnTimer = 2.4;
+  private auctionLots: AuctionLot[] = createAuctionSession('SUOI-7K4M', 1);
+  private auctionBucket = 1;
+  private auctionTickAccum = 0;
+  private roamingMasters: RoamingAiMaster[] = createRoamingAiMasters();
+  private activeDuel: DuelState | null = null;
+  private duelTickAccum = 0;
+  private activeVfx: SkillVfx[] = [];
+  private ambientShadows: AmbientFishShadow[] = [];
+  private survivalTickAccum = 0;
+  private screen: GameScreenState = 'title';
+  private rafId: number | null = null;
+  private lastTime = 0;
+  private elapsed = 0;
+
+  // Player state
+  private playerX = SPAWN_POINT.x;
+  private playerY = SPAWN_POINT.y;
+  private facing: Facing = 'right';
+  private moving = false;
+  private stepDist = 0;
+  private stepFootCooldown = 0;
+  private playerEmote: string | null = null;
+  private playerEmoteTimer = 0;
+  private localPlayerName = 'Người câu';
+
+  // Camera
+  private camX = 14.5;
+  private camY = 14.2;
+  private shake = 0;
+  private hitstop = 0;
+
+  // Progression
+  private coins = 0;
+  private rodLevel = 1;
+  private totalCaught = 0;
+  private timeOfDay = 0.28; // calm golden morning
+  private caughtCounts: Record<string, number> = {};
+  private bestWeights: Record<string, number> = {};
+
+  // Fishing state machine
+  private fishingPhase: FishingPhase = 'idle';
+  private castCharge = 0;
+  private chargeDir = 1;
+  private castOriginX = 0;
+  private castOriginY = 0;
+  private bobberX = 0;
+  private bobberY = 0;
+  private bobberTargetX = 0;
+  private bobberTargetY = 0;
+  private castAnimT = 0;
+  private biteTimer = 0;
+  private biteWindow = 0;
+  private activeHabitat: HabitatKind = 'pond';
+  private activeFish: FishSpecies | null = null;
+  private reelProgress = 0;
+  private reelTension = 0;
+  private fishThrashing = false;
+  private thrashTimer = 0;
+  private reelTickTimer = 0;
+  private resultTimer = 0;
+  private lastCatch: CatchRecord | null = null;
+  private toastText: string | null = null;
+  private toastTimer = 0;
+  private raidAssistCooldown = 0;
+
+  // Input state
+  private keys = new Set<string>();
+  private pointerDown = false;
+  private pointerWorldX = 0;
+  private pointerWorldY = 0;
+  private pointerActive = false;
+  private spaceJustPressed = false;
+  private actionHeld = false;
+
+  // Pools (Zero-GC)
+  private ripples: Ripple[] = Array.from({ length: 36 }, () => ({
+    active: false,
+    x: 0,
+    y: 0,
+    r: 0,
+    maxR: 1,
+    alpha: 0,
+    color: '#d8f3ee',
+  }));
+  private particles: Particle[] = Array.from({ length: 84 }, () => ({
+    active: false,
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    life: 0,
+    maxLife: 1,
+    size: 2,
+    color: '#9fd48d',
+    kind: 'leaf',
+  }));
+  private ambientTimer = 0;
+  private rippleTimer = 0;
+
+  // P2P Peers
+  private remotePeers = new Map<string, RemotePeerState & { renderX: number; renderY: number }>();
+  private peerEmitTimer = 0;
+
+  // Throttled HUD sync
+  private hudEmitTimer = 0;
+  private lastHudPhase: FishingPhase = 'idle';
+
+  private bakedChunks = new Map<
+    string,
+    {
+      canvas: HTMLCanvasElement;
+      waterTiles: { tx: number; ty: number; lx: number; ly: number; isStream: boolean; flowX: number; flowY: number; variant: number }[];
+    }
+  >();
+  private lanternGlowCanvas: HTMLCanvasElement;
+  private crystalGlowCanvas: HTMLCanvasElement;
+
+  private viewW = 1280;
+  private viewH = 720;
+
+  constructor(canvas: HTMLCanvasElement, initialSeed: string, callbacks: EngineCallbacks) {
+    this.canvas = canvas;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Canvas2D context unavailable');
+    this.ctx = context;
+    this.ctx.imageSmoothingEnabled = false;
+    this.atlas = getSpriteAtlas();
+    this.callbacks = callbacks;
+    this.gen = new SeededWorldGenerator(initialSeed);
+    this.cityGen = new CityWorldGenerator(initialSeed);
+    this.rpg = loadRpgState(this.gen.seed);
+    this.playerX = this.gen.spawnPoint.x;
+    this.playerY = this.gen.spawnPoint.y;
+    this.facing = this.gen.defaultFacing;
+    this.camX = this.gen.signaturePondCenter.x;
+    this.camY = this.gen.signaturePondCenter.y;
+    this.anchorRoamingAiMasters();
+
+    const glow = document.createElement('canvas');
+    glow.width = 160;
+    glow.height = 160;
+    const gctx = glow.getContext('2d')!;
+    const grad = gctx.createRadialGradient(80, 80, 6, 80, 80, 76);
+    grad.addColorStop(0, 'rgba(255, 214, 122, 0.42)');
+    grad.addColorStop(1, 'rgba(255, 214, 122, 0)');
+    gctx.fillStyle = grad;
+    gctx.fillRect(0, 0, 160, 160);
+    this.lanternGlowCanvas = glow;
+
+    const cglow = document.createElement('canvas');
+    cglow.width = 140;
+    cglow.height = 140;
+    const cgctx = cglow.getContext('2d')!;
+    const cgrad = cgctx.createRadialGradient(70, 70, 4, 70, 70, 66);
+    cgrad.addColorStop(0, 'rgba(92, 232, 224, 0.36)');
+    cgrad.addColorStop(0.55, 'rgba(130, 96, 214, 0.16)');
+    cgrad.addColorStop(1, 'rgba(92, 232, 224, 0)');
+    cgctx.fillStyle = cgrad;
+    cgctx.fillRect(0, 0, 140, 140);
+    this.crystalGlowCanvas = cglow;
+
+    this.resize();
+    this.bindEvents();
+    this.seedAmbientLeaves();
+    this.emitHud(true);
+    this.startLoop();
+  }
+
+  private resize(): void {
+    const rect = this.canvas.parentElement?.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect?.width ?? window.innerWidth));
+    const h = Math.max(240, Math.floor(rect?.height ?? window.innerHeight));
+    this.viewW = w;
+    this.viewH = h;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    this.canvas.width = Math.floor(w * dpr);
+    this.canvas.height = Math.floor(h * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.ctx.imageSmoothingEnabled = false;
+  }
+
+  private bindEvents(): void {
+    if (typeof ResizeObserver !== 'undefined' && this.canvas.parentElement) {
+      this.resizeObserver = new ResizeObserver(() => this.resize());
+      this.resizeObserver.observe(this.canvas.parentElement);
+    }
+    window.addEventListener('resize', this.onResize);
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
+    document.addEventListener('visibilitychange', this.onVisibility);
+
+    this.canvas.addEventListener('pointerdown', this.onPointerDown);
+    window.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointerup', this.onPointerUp);
+  }
+
+  public dispose(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.resizeObserver?.disconnect();
+    window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onBlur);
+    document.removeEventListener('visibilitychange', this.onVisibility);
+    this.canvas.removeEventListener('pointerdown', this.onPointerDown);
+    window.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointerup', this.onPointerUp);
+  }
+
+  private onResize = (): void => this.resize();
+
+  private onBlur = (): void => {
+    this.keys.clear();
+    this.pointerDown = false;
+    this.actionHeld = false;
+  };
+
+  private onVisibility = (): void => {
+    if (document.hidden) {
+      this.keys.clear();
+      this.pointerDown = false;
+      this.actionHeld = false;
+    }
+  };
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      return;
+    }
+
+    const code = e.code;
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+      e.preventDefault();
+    }
+
+    this.audio.unlock();
+
+    if (this.screen === 'title') {
+      if (code === 'Enter' || code === 'Space') {
+        this.startGame();
+      }
+      return;
+    }
+
+    if (code === 'Escape' || code === 'KeyP') {
+      this.callbacks.onRequestPauseToggle?.();
+      return;
+    }
+
+    if (code === 'KeyM') {
+      this.toggleMute();
+      return;
+    }
+
+    if (this.screen !== 'playing') return;
+
+    if (code === 'KeyE') {
+      this.triggerWave();
+      return;
+    }
+
+    if (code === 'KeyF' || code === 'Enter') {
+      if (this.interactPortal()) {
+        return;
+      }
+    }
+
+    if (code === 'KeyB') {
+      if (this.toggleBoat()) {
+        return;
+      }
+    }
+
+    if (code === 'KeyC') {
+      this.callbacks.onOpenCityTab?.('shop');
+      return;
+    }
+
+    if (code === 'KeyQ') {
+      this.castActiveSkill();
+      return;
+    }
+
+    if (code === 'KeyH') {
+      this.callRaidAssist();
+      return;
+    }
+
+    if (code === 'KeyV') {
+      const rival = this.findNearbyAiRival(3.2);
+      if (rival && !this.activeDuel) {
+        this.startDuelWithRival(rival.id, 5);
+        return;
+      }
+      this.callbacks.onOpenSanctuaryTab?.('pond');
+      return;
+    }
+
+    if (code === 'Space' && !this.keys.has('Space')) {
+      this.spaceJustPressed = true;
+      this.pointerActive = false;
+      this.actionHeld = true;
+    }
+
+    this.keys.add(code);
+  };
+
+  private onKeyUp = (e: KeyboardEvent): void => {
+    this.keys.delete(e.code);
+    if (e.code === 'Space') {
+      this.actionHeld = this.pointerDown;
+      if (this.fishingPhase === 'charging' && this.screen === 'playing') {
+        this.releaseCast();
+      }
+    }
+  };
+
+  private screenToWorld(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    return {
+      x: this.camX + (sx - this.viewW / 2) / TILE_SCREEN,
+      y: this.camY + (sy - this.viewH / 2) / TILE_SCREEN,
+    };
+  }
+
+  private onPointerDown = (e: PointerEvent): void => {
+    if (e.button !== 0 || this.screen !== 'playing') return;
+    this.audio.unlock();
+    const w = this.screenToWorld(e.clientX, e.clientY);
+    this.pointerWorldX = w.x;
+    this.pointerWorldY = w.y;
+    this.pointerActive = true;
+    this.pointerDown = true;
+    this.actionHeld = true;
+
+    // Face toward click position when idle
+    if (this.fishingPhase === 'idle' || this.fishingPhase === 'caught' || this.fishingPhase === 'escaped') {
+      const dx = w.x - this.playerX;
+      const dy = w.y - this.playerY;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        this.facing = dx >= 0 ? 'right' : 'left';
+      } else {
+        this.facing = dy >= 0 ? 'down' : 'up';
+      }
+    }
+
+    this.spaceJustPressed = true;
+  };
+
+  private onPointerMove = (e: PointerEvent): void => {
+    if (this.screen !== 'playing') return;
+    const w = this.screenToWorld(e.clientX, e.clientY);
+    this.pointerWorldX = w.x;
+    this.pointerWorldY = w.y;
+  };
+
+  private onPointerUp = (): void => {
+    this.pointerDown = false;
+    this.actionHeld = this.keys.has('Space');
+    if (this.fishingPhase === 'charging' && this.screen === 'playing') {
+      this.releaseCast();
+    }
+  };
+
+  // --- Public Control API ---
+  public setLocalPlayerName(name: string): void {
+    this.localPlayerName = name.trim().slice(0, 24) || 'Người câu';
+  }
+
+  public startGame(): void {
+    this.screen = 'playing';
+    document.body.dataset.state = 'playing';
+    this.keys.clear();
+    this.pointerDown = false;
+    this.actionHeld = false;
+    this.spaceJustPressed = false;
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    this.camX = this.playerX + 1.2;
+    this.camY = this.playerY;
+    this.emitHud(true);
+  }
+
+  public setScreen(screen: GameScreenState): void {
+    this.screen = screen;
+    document.body.dataset.state = screen;
+    if (screen !== 'playing') {
+      this.keys.clear();
+      this.pointerDown = false;
+      this.actionHeld = false;
+    }
+    this.emitHud(true);
+  }
+
+  public setSeed(seed: string, resetPosition = true): void {
+    this.gen = new SeededWorldGenerator(seed);
+    this.cityGen = new CityWorldGenerator(seed);
+    this.activeCave = null;
+    this.activeRadGen = null;
+    this.worldLayer = 'surface';
+    this.rpg = loadRpgState(this.gen.seed);
+    this.bakedChunks.clear();
+    this.caveBakedChunks.clear();
+    this.cityBakedChunks.clear();
+    this.radBakedChunks.clear();
+    if (resetPosition) {
+      this.playerX = this.gen.spawnPoint.x;
+      this.playerY = this.gen.spawnPoint.y;
+      this.facing = this.gen.defaultFacing;
+      this.camX = this.gen.signaturePondCenter.x;
+      this.camY = this.gen.signaturePondCenter.y;
+    }
+    this.ambientShadows = [];
+    this.resetFishingState();
+    this.anchorRoamingAiMasters();
+    this.emitHud(true);
+  }
+
+  public resetToSpawnNewWorld(seed: string): void {
+    this.gen = new SeededWorldGenerator(seed);
+    this.cityGen = new CityWorldGenerator(seed);
+    this.activeCave = null;
+    this.activeRadGen = null;
+    this.worldLayer = 'surface';
+    this.bakedChunks.clear();
+    this.caveBakedChunks.clear();
+    this.cityBakedChunks.clear();
+    this.radBakedChunks.clear();
+    this.playerX = this.gen.spawnPoint.x;
+    this.playerY = this.gen.spawnPoint.y;
+    this.facing = this.gen.defaultFacing;
+    this.coins = 0;
+    this.rodLevel = 1;
+    this.totalCaught = 0;
+    this.timeOfDay = 0.28;
+    this.caughtCounts = {};
+    this.bestWeights = {};
+    this.lastCatch = null;
+    this.rpg = createInitialRpgState();
+    this.activeTournament = null;
+    this.ambientShadows = [];
+    saveRpgState(this.gen.seed, this.rpg);
+    this.resetFishingState();
+    this.anchorRoamingAiMasters();
+    this.camX = this.gen.signaturePondCenter.x;
+    this.camY = this.gen.signaturePondCenter.y;
+    this.showToast(`Đã mở thế giới mới · ${this.gen.seed}`);
+    this.emitHud(true);
+  }
+
+  public loadSaveSlot(slot: SaveSlotData): void {
+    this.gen = new SeededWorldGenerator(slot.worldSeed);
+    this.cityGen = new CityWorldGenerator(slot.worldSeed);
+    this.activeCave = null;
+    this.activeRadGen = null;
+    this.worldLayer = 'surface';
+    this.rpg = loadRpgState(slot.worldSeed);
+    if (slot.rpgCompact) {
+      const c = slot.rpgCompact;
+      this.rpg.cultivation = {
+        pathId: c.pathId,
+        realmIndex: c.realmIndex,
+        subStage: c.subStage,
+        xp: c.xp,
+      };
+      this.rpg.boatLevel = Math.max(this.rpg.boatLevel, c.boatLevel);
+      this.rpg.spiritStones = Math.max(this.rpg.spiritStones, c.spiritStones);
+      this.rpg.rodShards = Math.max(this.rpg.rodShards, c.rodShards);
+      this.rpg.secretKeys = Math.max(this.rpg.secretKeys, c.secretKeys);
+      this.rpg.duelWins = Math.max(this.rpg.duelWins, c.duelWins);
+      this.rpg.activePetId = c.activePetId ?? this.rpg.activePetId;
+      for (const pet of c.ownedPets) {
+        if (!this.rpg.ownedPets.includes(pet)) this.rpg.ownedPets.push(pet);
+      }
+      this.rpg.maxUnlockedRadLevel = Math.max(this.rpg.maxUnlockedRadLevel, c.unlockedRadLevel);
+      this.rpg.food = Math.max(0, Math.min(100, c.food ?? this.rpg.food));
+      this.rpg.hp = Math.max(1, Math.min(100, c.hp ?? this.rpg.hp));
+    }
+    this.bakedChunks.clear();
+    this.caveBakedChunks.clear();
+    this.cityBakedChunks.clear();
+    this.radBakedChunks.clear();
+    this.ambientShadows = [];
+    this.playerX = slot.playerX;
+    this.playerY = slot.playerY;
+    this.facing = slot.facing;
+    this.coins = slot.coins;
+    this.rodLevel = Math.max(1, Math.min(ROD_TIERS.length, slot.rodLevel));
+    this.totalCaught = slot.totalCaught;
+    this.timeOfDay = slot.timeOfDay;
+    this.caughtCounts = { ...slot.caughtCounts };
+    this.bestWeights = { ...slot.bestWeights };
+    this.lastCatch = null;
+    this.resetFishingState();
+    if (!this.gen.isWalkable(this.playerX, this.playerY)) {
+      this.playerX = this.gen.spawnPoint.x;
+      this.playerY = this.gen.spawnPoint.y;
+      this.facing = this.gen.defaultFacing;
+    }
+    this.camX = this.playerX;
+    this.camY = this.playerY;
+    this.anchorRoamingAiMasters();
+    this.showToast(`Đã quay lại ${slot.worldName}`);
+    this.emitHud(true);
+  }
+
+  public travelToCity(): void {
+    if (this.worldLayer === 'surface') {
+      this.returnSurfacePos = { x: this.playerX, y: this.playerY };
+    }
+    this.activeCave = null;
+    this.activeRadGen = null;
+    this.rpg.onBoat = false;
+    this.worldLayer = 'city';
+    this.playerX = this.cityGen.spawnPos.x;
+    this.playerY = this.cityGen.spawnPos.y;
+    this.facing = 'right';
+    this.camX = this.playerX;
+    this.camY = this.playerY;
+    this.resetFishingState();
+    this.showToast('Chào mừng tới Thành Phố Ngư Hải!');
+    this.emitHud(true);
+  }
+
+  public travelToSurface(): void {
+    this.activeCave = null;
+    this.activeRadGen = null;
+    this.rpg.onBoat = false;
+    this.worldLayer = 'surface';
+    this.playerX = this.returnSurfacePos.x;
+    this.playerY = this.returnSurfacePos.y;
+    this.facing = 'down';
+    this.camX = this.playerX;
+    this.camY = this.playerY;
+    this.resetFishingState();
+    this.showToast('Đã trở lại khu rừng');
+    this.emitHud(true);
+  }
+
+  public travelToOcean(): void {
+    if (this.rpg.boatLevel <= 0) {
+      this.showToast('Bạn cần mua thuyền tại Tiệm Cần & Thuyền trước khi ra khơi!');
+      this.callbacks.onOpenCityTab?.('shop');
+      return;
+    }
+    if (this.worldLayer === 'surface') {
+      this.returnSurfacePos = { x: this.playerX, y: this.playerY };
+    }
+    this.activeCave = null;
+    this.activeRadGen = null;
+    this.worldLayer = 'ocean';
+    this.rpg.onBoat = true;
+    this.playerX = this.cityGen.oceanEntryPos.x;
+    this.playerY = this.cityGen.oceanEntryPos.y;
+    this.facing = 'right';
+    this.camX = this.playerX;
+    this.camY = this.playerY;
+    this.resetFishingState();
+    const boat = getBoatTier(this.rpg.boatLevel);
+    this.showToast(`Đã ra khơi bằng ${boat?.name ?? 'thuyền'}!`);
+    this.emitHud(true);
+  }
+
+  public travelToRadiationLake(level: number): void {
+    const lv = Math.max(1, Math.min(100, Math.round(level)));
+    if (this.worldLayer === 'surface') {
+      this.returnSurfacePos = { x: this.playerX, y: this.playerY };
+    }
+    this.activeCave = null;
+    this.rpg.onBoat = false;
+    this.rpg.radiationLevel = lv;
+    this.rpg.maxUnlockedRadLevel = Math.max(this.rpg.maxUnlockedRadLevel, lv);
+    this.activeRadGen = new RadiationWorldGenerator(this.gen.seed, lv);
+    this.radBakedChunks.clear();
+    this.worldLayer = 'radiation';
+    this.playerX = this.activeRadGen.spawnPos.x;
+    this.playerY = this.activeRadGen.spawnPos.y;
+    this.facing = 'right';
+    this.camX = this.playerX;
+    this.camY = this.playerY;
+    this.resetFishingState();
+    saveRpgState(this.gen.seed, this.rpg);
+    this.showToast(`Hồ Phóng Xạ Cấp ${lv} · Lực cá ~${formatBigNumber(getRadiationLakePower(lv))}`);
+    this.emitHud(true);
+  }
+
+  public toggleBoat(): boolean {
+    if (this.worldLayer !== 'city' && this.worldLayer !== 'ocean') return false;
+    if (!this.rpg.onBoat) {
+      if (!this.cityGen.isNearBoatDock(this.playerX, this.playerY)) return false;
+      if (this.rpg.boatLevel <= 0) {
+        this.showToast('Chưa có thuyền! Hãy mua thuyền ở Tiệm Cần & Thuyền.');
+        return true;
+      }
+      this.rpg.onBoat = true;
+      this.worldLayer = 'ocean';
+      this.playerX = Math.max(20.0, this.playerX + 1.4);
+      this.showToast('Đã lên thuyền ra biển! Nhấn B tại cầu cảng để lên bờ.');
+    } else {
+      if (this.playerX > 24.5) {
+        this.showToast('Hãy chèo thuyền về gần cầu cảng (trái) để cập bến.');
+        return true;
+      }
+      this.rpg.onBoat = false;
+      this.worldLayer = 'city';
+      this.playerX = this.cityGen.dockLaunchPos.x;
+      this.playerY = this.cityGen.dockLaunchPos.y;
+      this.showToast('Đã cập bến cảng Ngư Hải.');
+    }
+    this.emitHud(true);
+    return true;
+  }
+
+  public interactPortal(): boolean {
+    if (this.fishingPhase !== 'idle' || this.screen !== 'playing') return false;
+    if (this.worldLayer === 'surface') {
+      if (Math.hypot(this.playerX - 2.5, this.playerY - 17.5) <= 2.4) {
+        this.travelToCity();
+        return true;
+      }
+      const portal = this.gen.findNearbyPortal(this.playerX, this.playerY, 2.3);
+      if (!portal) return false;
+      this.returnSurfacePos = { x: portal.x, y: portal.y + 1.2 };
+      this.activeCave = new CaveWorldGenerator(this.gen.seed, portal.caveId);
+      this.caveBakedChunks.clear();
+      this.worldLayer = 'cave';
+      this.playerX = this.activeCave.spawnPos.x;
+      this.playerY = this.activeCave.spawnPos.y;
+      this.facing = 'down';
+      this.camX = this.playerX;
+      this.camY = this.playerY;
+      this.audio.playSplash();
+      this.showToast(`Đã bước vào ${portal.name}`);
+      this.emitHud(true);
+      return true;
+    } else if (this.worldLayer === 'cave' && this.activeCave) {
+      if (!this.activeCave.isNearExit(this.playerX, this.playerY, 2.3)) return false;
+      this.travelToSurface();
+      return true;
+    } else if (this.worldLayer === 'city') {
+      const spot = this.cityGen.findNearbySpot(this.playerX, this.playerY, 2.8);
+      if (!spot) return false;
+      if (spot.kind === 'exit_city') {
+        this.travelToSurface();
+      } else if (spot.kind === 'open_shop') {
+        this.callbacks.onOpenCityTab?.('shop');
+      } else if (spot.kind === 'open_inn') {
+        this.callbacks.onOpenCityTab?.('inn');
+      } else if (spot.kind === 'open_market') {
+        this.callbacks.onOpenCityTab?.('market');
+      } else if (spot.kind === 'open_pavilion') {
+        this.callbacks.onOpenCityTab?.('cultivation');
+      } else if (spot.kind === 'open_arena') {
+        this.callbacks.onOpenTournamentModal?.();
+      } else if (spot.kind === 'enter_rad') {
+        this.callbacks.onOpenCityTab?.('radiation');
+      }
+      return true;
+    } else if (this.worldLayer === 'radiation' && this.activeRadGen) {
+      if (this.activeRadGen.isNearExit(this.playerX, this.playerY, 2.6)) {
+        this.travelToCity();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private getActiveBiomeAt(wx: number, wy: number): BiomeKind {
+    if (this.worldLayer === 'cave') return 'cave';
+    if (this.worldLayer === 'radiation') return 'radiation';
+    if (this.worldLayer === 'ocean') return 'ocean';
+    if (this.worldLayer === 'city') {
+      const t = this.cityGen.getTileAt(Math.floor(wx), Math.floor(wy));
+      return t.biome;
+    }
+    return this.gen.getBiomeAt(wx, wy);
+  }
+
+  private getActiveTileAt(tx: number, ty: number) {
+    if (this.worldLayer === 'cave' && this.activeCave) return this.activeCave.getTileAt(tx, ty);
+    if (this.worldLayer === 'radiation' && this.activeRadGen) return this.activeRadGen.getTileAt(tx, ty);
+    if (this.worldLayer === 'city' || this.worldLayer === 'ocean') return this.cityGen.getTileAt(tx, ty);
+    return this.gen.getTileAt(tx, ty);
+  }
+
+  private getActiveChunk(cx: number, cy: number) {
+    if (this.worldLayer === 'cave' && this.activeCave) return this.activeCave.getChunk(cx, cy);
+    if (this.worldLayer === 'radiation' && this.activeRadGen) return this.activeRadGen.getChunk(cx, cy);
+    if (this.worldLayer === 'city' || this.worldLayer === 'ocean') return this.cityGen.getChunk(cx, cy);
+    return this.gen.getChunk(cx, cy);
+  }
+
+  private isActiveWalkable(wx: number, wy: number): boolean {
+    if (this.worldLayer === 'cave' && this.activeCave) return this.activeCave.isWalkable(wx, wy);
+    if (this.worldLayer === 'radiation' && this.activeRadGen) return this.activeRadGen.isWalkable(wx, wy);
+    if (this.worldLayer === 'city' || this.worldLayer === 'ocean') {
+      const boat = getBoatTier(this.rpg.boatLevel);
+      return this.cityGen.isWalkable(wx, wy, this.rpg.onBoat, Boolean(boat?.deepOceanAccess));
+    }
+    return this.gen.isWalkable(wx, wy);
+  }
+
+  private findActiveWaterTarget(px: number, py: number, facing: Facing, maxDist = 6.2) {
+    if (this.worldLayer === 'cave' && this.activeCave) return this.activeCave.findNearbyWaterTarget(px, py, facing, maxDist);
+    if (this.worldLayer === 'radiation' && this.activeRadGen) return this.activeRadGen.findNearbyWaterTarget(px, py, facing, maxDist);
+    if (this.worldLayer === 'city' || this.worldLayer === 'ocean') return this.cityGen.findNearbyWaterTarget(px, py, facing, maxDist);
+    return this.gen.findNearbyWaterTarget(px, py, facing, maxDist);
+  }
+
+  private getActiveHabitatAt(wx: number, wy: number) {
+    if (this.worldLayer === 'cave' && this.activeCave) return this.activeCave.getHabitatAt(wx, wy);
+    if (this.worldLayer === 'radiation' && this.activeRadGen) return this.activeRadGen.getHabitatAt(wx, wy);
+    if (this.worldLayer === 'city' || this.worldLayer === 'ocean') return this.cityGen.getHabitatAt(wx, wy);
+    return this.gen.getHabitatAt(wx, wy);
+  }
+
+  public getSavePayload(worldName: string): Omit<SaveSlotData, 'slotId' | 'ownerId' | 'savedAtMs' | 'source'> {
+    // Save surface coordinates if inside cave/city/ocean/radiation so reloads always land cleanly on surface
+    const savePos = this.worldLayer === 'surface' ? { x: this.playerX, y: this.playerY } : this.returnSurfacePos;
+    saveRpgState(this.gen.seed, this.rpg);
+    return {
+      worldSeed: this.gen.seed,
+      worldName: worldName.trim() || `Thế giới ${this.gen.seed}`,
+      playerX: savePos.x,
+      playerY: savePos.y,
+      facing: this.facing,
+      coins: Math.min(1e15, this.coins),
+      rodLevel: Math.max(1, Math.min(ROD_TIERS.length, this.rodLevel)),
+      totalCaught: this.totalCaught,
+      timeOfDay: this.timeOfDay,
+      caughtCounts: { ...this.caughtCounts },
+      bestWeights: { ...this.bestWeights },
+      rpgCompact: {
+        pathId: this.rpg.cultivation.pathId,
+        realmIndex: this.rpg.cultivation.realmIndex,
+        subStage: this.rpg.cultivation.subStage,
+        xp: this.rpg.cultivation.xp,
+        boatLevel: this.rpg.boatLevel,
+        spiritStones: this.rpg.spiritStones,
+        rodShards: this.rpg.rodShards,
+        secretKeys: this.rpg.secretKeys,
+        duelWins: this.rpg.duelWins,
+        activePetId: this.rpg.activePetId,
+        ownedPets: [...this.rpg.ownedPets],
+        unlockedRadLevel: this.rpg.maxUnlockedRadLevel,
+        food: Math.round(this.rpg.food),
+        hp: Math.round(this.rpg.hp),
+      },
+    };
+  }
+
+  private persistRpg(): void {
+    saveRpgState(this.gen.seed, this.rpg);
+  }
+
+  public upgradeRod(level: number): boolean {
+    const tier = getRodTier(level);
+    if (level <= this.rodLevel || level > ROD_TIERS.length) return false;
+    if (this.coins < tier.cost) {
+      this.showToast(`Cần thêm ${formatBigNumber(tier.cost - this.coins)} xu để mua ${tier.name}.`);
+      return false;
+    }
+    this.coins -= tier.cost;
+    this.rodLevel = level;
+    this.audio.playCatch(true);
+    this.showToast(`Đã sở hữu ${tier.name}!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public buyBoat(level: number): boolean {
+    const tier = BOAT_TIERS.find((b) => b.level === level);
+    if (!tier || level <= this.rpg.boatLevel) return false;
+    if (this.coins < tier.cost) {
+      this.showToast(`Cần thêm ${formatBigNumber(tier.cost - this.coins)} xu để mua thuyền.`);
+      return false;
+    }
+    this.coins -= tier.cost;
+    this.rpg.boatLevel = level;
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.showToast(`Đã hạ thuỷ ${tier.name}! Ra cầu cảng nhấn B để đi biển.`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public buyFood(foodId: string): boolean {
+    const item = FOOD_ITEMS.find((f) => f.id === foodId);
+    if (!item) return false;
+    if (this.coins < item.cost) {
+      this.showToast('Không đủ xu để mua món này.');
+      return false;
+    }
+    this.coins -= item.cost;
+    this.rpg.stamina = Math.min(this.rpg.maxStamina, this.rpg.stamina + item.staminaRestore);
+    this.rpg.food = Math.min(this.rpg.maxFood, this.rpg.food + item.foodRestore);
+    this.rpg.hp = Math.min(this.rpg.maxHp, this.rpg.hp + item.hpRestore);
+    this.grantCultivationXp(item.xpInstant);
+    const existing = this.rpg.activeBuffs.find((b) => b.kind === item.buffKind);
+    if (existing) {
+      existing.value = Math.max(existing.value, item.buffValue);
+      existing.remainingCatches = Math.max(existing.remainingCatches, item.buffCharges);
+      existing.label = item.name;
+    } else {
+      this.rpg.activeBuffs.push({
+        kind: item.buffKind,
+        value: item.buffValue,
+        remainingCatches: item.buffCharges,
+        label: item.name,
+      });
+    }
+    this.persistRpg();
+    this.audio.playCatch(false);
+    this.showToast(`Đã dùng ${item.name}! (+${item.foodRestore} thức ăn, +${item.hpRestore} máu, +${formatBigNumber(item.xpInstant)} Tu Vi)`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public sellFishFromBag(speciesId: string, sellAll = true): boolean {
+    const entry = this.rpg.fishBag[speciesId];
+    if (!entry || entry.qty <= 0) return false;
+    const dayBucket = Math.floor(Date.now() / (1000 * 60 * 60));
+    const mult = getMarketMultiplier(speciesId, this.gen.seed, dayBucket);
+    const qty = sellAll ? entry.qty : 1;
+    const earned = Math.round(entry.baseValue * mult * qty);
+    this.coins += earned;
+    entry.qty -= qty;
+    if (entry.qty <= 0) {
+      delete this.rpg.fishBag[speciesId];
+    }
+    this.persistRpg();
+    this.audio.playCatch(false);
+    this.showToast(`Đã bán ${qty} ${entry.name} thu về +${formatBigNumber(earned)} xu!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public buyTreasureMap(mapId: string): boolean {
+    const map = TREASURE_MAPS.find((m) => m.id === mapId);
+    if (!map) return false;
+    if (this.coins < map.cost) {
+      this.showToast(`Cần thêm ${formatBigNumber(map.cost - this.coins)} xu để mua bản đồ.`);
+      return false;
+    }
+    this.coins -= map.cost;
+    this.rpg.ownedMaps[map.id] = (this.rpg.ownedMaps[map.id] ?? 0) + map.charges;
+    this.rpg.activeMapId = map.id;
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.showToast(`Đã kích hoạt ${map.name} (${map.charges} lượt)!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public activateTreasureMap(mapId: string): void {
+    if ((this.rpg.ownedMaps[mapId] ?? 0) <= 0) return;
+    this.rpg.activeMapId = this.rpg.activeMapId === mapId ? null : mapId;
+    this.persistRpg();
+    this.emitHud(true);
+  }
+
+  public claimQuest(questId: string): boolean {
+    const qp = this.rpg.quests.find((q) => q.quest.id === questId);
+    if (!qp || qp.claimed || qp.current < qp.quest.targetValue) return false;
+    qp.claimed = true;
+    this.coins += qp.quest.rewardCoins;
+    this.rpg.cultivation.xp += qp.quest.rewardXp;
+    this.rpg.spiritStones += qp.quest.rewardStones;
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.showToast(`Hoàn thành "${qp.quest.title}": +${formatBigNumber(qp.quest.rewardCoins)} xu, +${qp.quest.rewardStones} Linh Thạch!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public selectCultivationPath(pathId: CultivationPathId): boolean {
+    const path = getCultivationPath(pathId);
+    if (!path) return false;
+    if (this.rpg.cultivation.pathId && this.rpg.cultivation.pathId !== pathId) {
+      const fee = 250;
+      if (this.coins < fee) {
+        this.showToast(`Cần ${fee} xu để chuyển hệ công pháp.`);
+        return false;
+      }
+      this.coins -= fee;
+    }
+    this.rpg.cultivation.pathId = pathId;
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.showToast(`Đã nhập môn ${path.name} (${path.elementLabel})!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  private grantCultivationXp(amount: number): void {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    this.rpg.cultivation.xp += amount;
+    const res = advanceCultivation(this.rpg.cultivation);
+    if (res.didAdvance) {
+      this.rpg.cultivation = res.next;
+      this.rpg.hp = Math.min(this.rpg.maxHp, this.rpg.hp + (res.majorBreakthrough ? 45 : 15));
+      this.shake = res.majorBreakthrough ? 0.55 : 0.25;
+      this.activeVfx.push({
+        x: this.playerX,
+        y: this.playerY,
+        color: res.majorBreakthrough ? '#fde047' : '#86efac',
+        kind: 'breakthrough',
+        life: 0,
+        maxLife: res.majorBreakthrough ? 1.8 : 1.1,
+        label: res.majorBreakthrough ? `ĐỘT PHÁ: ${formatRealmLabel(this.rpg.cultivation)}!` : `↑ ${formatRealmLabel(this.rpg.cultivation)}`,
+      });
+      this.audio.playCatch(true);
+      const label = formatRealmLabel(this.rpg.cultivation);
+      this.showToast(
+        res.majorBreakthrough
+          ? `TỰ ĐỘNG ĐỘT PHÁ ĐẠI CẢNH GIỚI! Đạt ${label}!`
+          : `Tự động thăng cấp: ${label}!`
+      );
+    }
+  }
+
+  private damageAnglerHp(amount: number, reason: string): void {
+    if (amount <= 0) return;
+    this.rpg.hp = Math.max(0, this.rpg.hp - amount);
+    if (this.rpg.hp <= 0) {
+      this.resetFishingState();
+      this.activeCave = null;
+      this.activeRadGen = null;
+      this.rpg.onBoat = false;
+      this.worldLayer = 'city';
+      this.playerX = this.cityGen.spawnPos.x;
+      this.playerY = this.cityGen.spawnPos.y;
+      this.camX = this.playerX;
+      this.camY = this.playerY;
+      this.rpg.hp = 60;
+      this.rpg.food = Math.max(45, this.rpg.food);
+      this.rpg.stamina = Math.max(60, this.rpg.stamina);
+      this.showToast(`Kiệt sức (${reason})! Đã được đưa về Thành Phố Ngư Hải dưỡng thương.`);
+      this.persistRpg();
+      this.emitHud(true);
+    }
+  }
+
+  public meditateCultivation(): boolean {
+    // Removed -15 TL meditation button per user request; cultivation now auto-breaks through via fishing & elixirs.
+    return false;
+  }
+
+  public breakthroughCultivation(): boolean {
+    if (!canBreakthrough(this.rpg.cultivation)) {
+      this.showToast('Chưa đủ Tu Vi để đột phá cảnh giới.');
+      return false;
+    }
+    const res = advanceCultivation(this.rpg.cultivation);
+    if (!res.didAdvance) return false;
+    this.rpg.cultivation = res.next;
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.shake = res.majorBreakthrough ? 0.55 : 0.3;
+    const label = formatRealmLabel(this.rpg.cultivation);
+    this.showToast(
+      res.majorBreakthrough ? `ĐỘT PHÁ ĐẠI CẢNH GIỚI! Đạt ${label}!` : `Thăng cấp thành công: ${label}!`
+    );
+    this.emitHud(true);
+    return true;
+  }
+
+  public startTournament(tierId: TournamentTier['id']): boolean {
+    const tier = TOURNAMENT_TIERS.find((t) => t.id === tierId);
+    if (!tier) return false;
+    if (this.coins < tier.entryFee) {
+      this.showToast(`Cần ${formatBigNumber(tier.entryFee)} xu để đăng ký ${tier.name}.`);
+      return false;
+    }
+    this.coins -= tier.entryFee;
+    const path = getCultivationPath(this.rpg.cultivation.pathId);
+    this.activeTournament = startTournamentSession(
+      tier,
+      this.localPlayerName,
+      formatRealmLabel(this.rpg.cultivation),
+      path?.color ?? '#2d6a4f'
+    );
+    this.tournamentTickAccum = 0;
+    this.audio.playCatch(false);
+    this.showToast(`Đã vào ${tier.name}! Hãy câu cá ngay để ghi điểm!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public claimTournamentReward(): boolean {
+    const t = this.activeTournament;
+    if (!t || !t.finished || t.rewardClaimed) return false;
+    const tier = TOURNAMENT_TIERS.find((x) => x.id === t.tierId);
+    if (!tier) return false;
+    const mult = t.playerRank === 1 ? 1 : t.playerRank === 2 ? 0.5 : t.playerRank === 3 ? 0.25 : 0.1;
+    const coins = Math.round(tier.rewardCoins * mult);
+    const xp = Math.round(tier.rewardXp * mult);
+    const stones = Math.round(tier.rewardStones * mult);
+    this.coins += coins;
+    this.rpg.cultivation.xp += xp;
+    this.rpg.spiritStones += stones;
+    if (t.playerRank === 1) {
+      this.rpg.tournamentWins += 1;
+      for (const qp of this.rpg.quests) {
+        if (qp.quest.kind === 'tournament_win' && !qp.claimed) {
+          qp.current = Math.max(qp.current, this.rpg.tournamentWins);
+        }
+      }
+    }
+    const playerScore = t.standings.find((s) => s.isPlayer)?.score ?? 0;
+    this.rpg.bestContestScore = Math.max(this.rpg.bestContestScore, playerScore);
+    t.rewardClaimed = true;
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.showToast(`Nhận thưởng Hạng #${t.playerRank}: +${formatBigNumber(coins)} xu, +${formatBigNumber(xp)} Tu Vi!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public closeTournament(): void {
+    this.activeTournament = null;
+    this.emitHud(true);
+  }
+
+  // --- Advanced Unique Systems Public API ---
+  public castActiveSkill(): boolean {
+    if (this.fishingPhase !== 'reeling' || !this.activeFish) {
+      this.showToast('Chỉ dùng tuyệt chiêu Công Pháp [Q] khi đang kéo cá!');
+      return false;
+    }
+    if (this.skillCooldown > 0) {
+      this.showToast(`Chiêu thức đang hồi (${Math.ceil(this.skillCooldown)}s)...`);
+      return false;
+    }
+    const skill = getSkillForPath(this.rpg.cultivation.pathId);
+    this.skillCooldown = skill.cooldownSec;
+    this.reelTension = Math.max(0.05, this.reelTension - skill.tensionDrop);
+    this.reelProgress = Math.min(0.99, this.reelProgress + skill.progressBoost);
+    this.fishStunTimer = Math.max(this.fishStunTimer, skill.stunSec);
+    this.fishThrashing = false;
+    this.fishSkillCast = null; // break fish's counter-skill!
+    if (skill.staminaGain > 0) {
+      this.rpg.stamina = Math.min(this.rpg.maxStamina, this.rpg.stamina + skill.staminaGain);
+    }
+    this.shake = 0.36;
+    this.activeVfx.push({
+      x: this.bobberX,
+      y: this.bobberY,
+      color: skill.vfxColor,
+      kind: skill.vfxKind,
+      life: 0,
+      maxLife: 1.05,
+      label: skill.name,
+    });
+    this.spawnRipple(this.bobberX, this.bobberY, 2.2, skill.vfxColor);
+    this.spawnSplashBurst(this.bobberX, this.bobberY, 18, skill.vfxColor);
+    this.audio.playCatch(false);
+    this.showToast(`Xuất chiêu ${skill.name}!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public equipLiveBait(speciesId: string): boolean {
+    const entry = this.rpg.fishBag[speciesId];
+    if (!entry || entry.qty <= 0) return false;
+    entry.qty -= 1;
+    if (entry.qty <= 0) delete this.rpg.fishBag[speciesId];
+    this.rpg.liveBait = {
+      speciesId: entry.speciesId,
+      name: entry.name,
+      weightKg: entry.weightKg,
+      rarity: entry.rarity,
+      charges: 4,
+    };
+    this.persistRpg();
+    this.showToast(`Đã móc mồi sống: ${entry.name} (4 lượt)!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public clearLiveBait(): void {
+    this.rpg.liveBait = null;
+    this.persistRpg();
+    this.emitHud(true);
+  }
+
+  public enterSecretRealm(): boolean {
+    if (this.rpg.secretKeys <= 0) {
+      this.showToast('Chưa có Lệnh Bài Bí Cảnh. Hãy câu dị vật hoặc mua ở Đấu Giá Đêm!');
+      return false;
+    }
+    this.rpg.secretKeys -= 1;
+    this.secretRealmSec = 90;
+    this.weather = 'eclipse';
+    this.weatherTimer = 90;
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.shake = 0.4;
+    this.showToast('Đã mở Bí Cảnh Ngầm (90s)! x3 Tu Vi & tăng mạnh cá huyền thoại!');
+    this.emitHud(true);
+    return true;
+  }
+
+  public selectPet(petId: string | null): void {
+    if (petId && !this.rpg.ownedPets.includes(petId)) return;
+    this.rpg.activePetId = petId;
+    this.persistRpg();
+    const pet = getPetById(petId);
+    this.showToast(pet ? `${pet.name} đã bay ra đồng hành cùng bạn!` : 'Đã thu hồi Linh Thú.');
+    this.emitHud(true);
+  }
+
+  public addFishToPond(speciesId: string): boolean {
+    const entry = this.rpg.fishBag[speciesId];
+    if (!entry || entry.qty <= 0) return false;
+    if (this.rpg.sanctuaryPond.length >= 6) {
+      this.showToast('Linh Trì đã đầy (tối đa 6 con). Hãy thu hồi hoặc lai tạo bớt.');
+      return false;
+    }
+    entry.qty -= 1;
+    if (entry.qty <= 0) delete this.rpg.fishBag[speciesId];
+    const palette = ['#2d8a68', '#d97a29', '#3a88d8', '#8e54c4', '#c94a29', '#4e8a1c'];
+    const color = palette[this.rpg.sanctuaryPond.length % palette.length];
+    this.rpg.sanctuaryPond.push(fishBagEntryToPondSlot(entry, color));
+    this.persistRpg();
+    this.showToast(`Đã thả ${entry.name} vào Linh Trì!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public removeFishFromPond(uid: string): void {
+    this.rpg.sanctuaryPond = this.rpg.sanctuaryPond.filter((f) => f.uid !== uid);
+    this.persistRpg();
+    this.emitHud(true);
+  }
+
+  public harvestPondStones(): boolean {
+    const now = Date.now();
+    const gain = computePondPassiveStones(this.rpg.sanctuaryPond, this.rpg.lastPondHarvestMs, now);
+    if (gain <= 0) {
+      this.showToast('Cá trong Linh Trì đang tụ khí — chờ thêm chút nhé.');
+      return false;
+    }
+    this.rpg.spiritStones += gain;
+    this.rpg.lastPondHarvestMs = now;
+    this.persistRpg();
+    this.audio.playCatch(false);
+    this.showToast(`Thu hoạch +${gain} linh thạch từ Linh Trì!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public breedMutants(uidA: string, uidB: string): boolean {
+    if (uidA === uidB) return false;
+    const cost = 15;
+    if (this.rpg.spiritStones < cost) {
+      this.showToast(`Cần ${cost} linh thạch để lai tạo đột biến.`);
+      return false;
+    }
+    const a = this.rpg.sanctuaryPond.find((f) => f.uid === uidA);
+    const b = this.rpg.sanctuaryPond.find((f) => f.uid === uidB);
+    if (!a || !b) return false;
+    this.rpg.spiritStones -= cost;
+    const mutant = breedMutantFish(a, b, this.gen.seed, this.rpg.mutants.length + 1);
+    this.rpg.mutants.unshift(mutant);
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.shake = 0.35;
+    this.showToast(`Lai tạo thành công: ${mutant.name}!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public sellMutant(uid: string): void {
+    const target = this.rpg.mutants.find((m) => m.uid === uid);
+    if (!target) return;
+    this.coins += target.valueCoins;
+    this.rpg.mutants = this.rpg.mutants.filter((m) => m.uid !== uid);
+    this.persistRpg();
+    this.audio.playCatch(false);
+    this.showToast(`Đã bán ${target.name} thu về ${formatBigNumber(target.valueCoins)} xu!`);
+    this.emitHud(true);
+  }
+
+  public startTribulation(): boolean {
+    if (!canBreakthrough(this.rpg.cultivation)) {
+      this.showToast('Cần tích đủ Tu Vi mới có thể gọi Thiên Kiếp Độ Kiếp.');
+      return false;
+    }
+    if (this.tribulation?.active) return false;
+    this.tribulation = createTribulation(this.rpg.cultivation.realmIndex + 1);
+    this.weather = 'eclipse';
+    this.weatherTimer = 50;
+    this.tribBoltSpawnTimer = 2.0;
+    this.shake = 0.45;
+    this.showToast('THIÊN KIẾP GIÁNG LÂM! Né sét trên mặt đất & câu 1 con cá trong 45s!');
+    this.emitHud(true);
+    return true;
+  }
+
+  public cycleWeatherNow(): void {
+    this.weather = pickNextWeather(this.weather);
+    this.weatherTimer = 75;
+    this.showToast(`Thời tiết chuyển sang: ${getWeatherDef(this.weather).label}!`);
+    this.emitHud(true);
+  }
+
+  public refreshAuction(): void {
+    this.auctionBucket += 1;
+    this.auctionLots = createAuctionSession(this.gen.seed, this.auctionBucket);
+    this.showToast('Phiên Đấu Giá Đêm mới đã khai mạc!');
+    this.emitHud(true);
+  }
+
+  public placeAuctionBid(lotId: string): boolean {
+    const lot = this.auctionLots.find((l) => l.id === lotId);
+    if (!lot || lot.sold) return false;
+    const bidAmount = Math.round(lot.currentBid * 1.15);
+    if (this.coins < bidAmount) {
+      this.showToast(`Cần ${formatBigNumber(bidAmount)} xu để trả giá cao hơn.`);
+      return false;
+    }
+    lot.currentBid = bidAmount;
+    lot.bidderName = this.localPlayerName;
+    lot.playerIsHighest = true;
+    this.audio.playCatch(false);
+    this.showToast(`Bạn đã dẫn đầu giá ${lot.name} (${formatBigNumber(bidAmount)} xu)!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public claimAuctionLot(lotId: string): boolean {
+    const lot = this.auctionLots.find((l) => l.id === lotId);
+    if (!lot || !lot.sold || !lot.playerIsHighest) return false;
+    if (this.coins < lot.currentBid) {
+      this.showToast('Không đủ xu để thanh toán vật phẩm trúng đấu giá.');
+      return false;
+    }
+    this.coins -= lot.currentBid;
+    if (lot.kind === 'rod_shards') {
+      const n = Number(lot.rewardValue) || 3;
+      this.rpg.rodShards += n;
+      this.showToast(`Nhận +${n} Mảnh Cần Thần (+${n * 18}% lực vĩnh viễn)!`);
+    } else if (lot.kind === 'secret_key') {
+      const n = Number(lot.rewardValue) || 2;
+      this.rpg.secretKeys += n;
+      this.showToast(`Nhận +${n} Lệnh Bài Bí Cảnh Ngầm!`);
+    } else if (lot.kind === 'pet_egg') {
+      const petId = lot.rewardValue;
+      if (!this.rpg.ownedPets.includes(petId)) {
+        this.rpg.ownedPets.push(petId);
+      }
+      this.rpg.activePetId = petId;
+      this.showToast(`Ấp nở thành công ${getPetById(petId)?.name ?? 'Linh Thú'}!`);
+    }
+    this.auctionLots = this.auctionLots.filter((l) => l.id !== lotId);
+    this.persistRpg();
+    this.audio.playCatch(true);
+    this.emitHud(true);
+    return true;
+  }
+
+  private isLayerWalkable(layer: WorldLayer, wx: number, wy: number): boolean {
+    if (layer === 'city' || layer === 'ocean') return this.cityGen.isWalkable(wx, wy, false, false);
+    if (layer === 'cave' && this.activeCave) return this.activeCave.isWalkable(wx, wy);
+    if (layer === 'radiation' && this.activeRadGen) return this.activeRadGen.isWalkable(wx, wy);
+    return this.gen.isWalkable(wx, wy);
+  }
+
+  private anchorRoamingAiMasters(): void {
+    const fresh = createRoamingAiMasters();
+    const dirs: Facing[] = ['right', 'left', 'down', 'up'];
+    const placed: { layer: WorldLayer; x: number; y: number }[] = [];
+
+    for (const m of fresh) {
+      const worldGen = m.layer === 'city' || m.layer === 'ocean' ? this.cityGen : this.gen;
+      if (m.casting) {
+        let found: { x: number; y: number; facing: Facing; bx: number; by: number } | null = null;
+        for (let r = 0; r <= 24 && !found; r++) {
+          for (let dy = -r; dy <= r && !found; dy++) {
+            for (let dx = -r; dx <= r && !found; dx++) {
+              if (r > 0 && Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+              const tx = Math.floor(m.homeX) + dx + 0.5;
+              const ty = Math.floor(m.homeY) + dy + 0.5;
+              if (!this.isLayerWalkable(m.layer, tx, ty)) continue;
+              if (m.layer === 'surface' && Math.hypot(tx - SPAWN_POINT.x, ty - SPAWN_POINT.y) < 2.4) continue;
+              if (placed.some((p) => p.layer === m.layer && Math.hypot(p.x - tx, p.y - ty) < 2.6)) continue;
+
+              for (const f of dirs) {
+                const water = worldGen.findNearbyWaterTarget(tx, ty, f, 4.8);
+                if (!water) continue;
+                const d = Math.hypot(water.x - tx, water.y - ty);
+                if (d >= 1.5 && isWaterTile(worldGen.getTileAt(Math.floor(water.x), Math.floor(water.y)).kind)) {
+                  found = { x: tx, y: ty, facing: f, bx: water.x, by: water.y };
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (found) {
+          m.x = found.x;
+          m.y = found.y;
+          m.homeX = found.x;
+          m.homeY = found.y;
+          m.targetX = found.x;
+          m.targetY = found.y;
+          m.facing = found.facing;
+          m.bobberX = found.bx;
+          m.bobberY = found.by;
+          placed.push({ layer: m.layer, x: found.x, y: found.y });
+        } else {
+          m.casting = false;
+          m.bobberX = undefined;
+          m.bobberY = undefined;
+        }
+      } else {
+        // Ensure strolling AI starts on a walkable spot
+        if (!this.isLayerWalkable(m.layer, m.homeX, m.homeY)) {
+          for (let r = 1; r <= 12; r++) {
+            const tx = Math.floor(m.homeX) + r + 0.5;
+            const ty = Math.floor(m.homeY) + 0.5;
+            if (this.isLayerWalkable(m.layer, tx, ty)) {
+              m.x = tx;
+              m.y = ty;
+              m.homeX = tx;
+              m.homeY = ty;
+              m.targetX = tx;
+              m.targetY = ty;
+              break;
+            }
+          }
+        }
+        placed.push({ layer: m.layer, x: m.x, y: m.y });
+      }
+    }
+    this.roamingMasters = fresh;
+  }
+
+  public callRaidAssist(): void {
+    if (this.fishingPhase !== 'reeling' || !this.activeFish) {
+      this.showToast('Chỉ gọi trợ lực [H] khi đang kéo cá!');
+      return;
+    }
+    if (this.raidAssistCooldown > 0) {
+      this.showToast(`Đợi ${Math.ceil(this.raidAssistCooldown)}s mới gọi thêm trợ lực được.`);
+      return;
+    }
+    const need = Math.max(1, (this.activeFish.minAnglersRequired ?? 2) - 1);
+    const sameLayer = this.roamingMasters.filter((m) => m.layer === this.worldLayer);
+    const candidates = sameLayer.length > 0 ? sameLayer : this.roamingMasters.slice(0, 4);
+    let recruited = 0;
+    for (const m of candidates) {
+      if (recruited >= Math.max(2, need)) break;
+      if (m.assistActive) continue;
+      // If an AI master is on another layer (e.g. cave/radiation), teleport them to support!
+      if (m.layer !== this.worldLayer) {
+        m.layer = this.worldLayer;
+        m.x = this.playerX + (recruited % 2 === 0 ? -1.8 : 1.8) + (recruited >= 2 ? 0.9 : 0);
+        m.y = this.playerY + (recruited >= 2 ? 1.1 : -0.8);
+      }
+      m.assistActive = true;
+      m.aiState = 'assisting';
+      m.speech = m.personality === 'aggressive' ? 'Ta giữ dây!' : m.personality === 'mentor' ? 'Bình tĩnh kéo!' : 'Tới giúp đây!';
+      m.speechTimer = 3.2;
+      m.facing = Math.abs(this.bobberX - m.x) > Math.abs(this.bobberY - m.y)
+        ? (this.bobberX > m.x ? 'right' : 'left')
+        : (this.bobberY > m.y ? 'down' : 'up');
+      recruited++;
+    }
+    this.raidAssistCooldown = 3.5;
+    if (recruited > 0) {
+      this.audio.playCatch(false);
+      this.spawnRipple(this.bobberX, this.bobberY, 1.5, '#ffdf7e');
+      this.showToast(`Đã gọi ${recruited} cao thủ AI tới kéo phụ ${this.activeFish.name}!`);
+    } else {
+      this.showToast('Tất cả cao thủ xung quanh đang hợp lực kéo cùng bạn rồi!');
+    }
+    this.emitHud(true);
+  }
+
+  private getAssistingAnglers(): { count: number; names: string[] } {
+    const names: string[] = [];
+    for (const m of this.roamingMasters) {
+      if (m.assistActive && m.layer === this.worldLayer) {
+        names.push(m.name);
+      }
+    }
+    for (const peer of this.remotePeers.values()) {
+      if (peer.fishingPhase === 'reeling' && Math.hypot(peer.x - this.playerX, peer.y - this.playerY) < 22) {
+        names.push(peer.name);
+      }
+    }
+    return { count: 1 + names.length, names };
+  }
+
+  public findNearbyAiRival(radius: number): RoamingAiMaster | null {
+    let best: RoamingAiMaster | null = null;
+    let bestDist = radius;
+    for (const m of this.roamingMasters) {
+      if (m.layer !== this.worldLayer) continue;
+      const d = Math.hypot(m.x - this.playerX, m.y - this.playerY);
+      if (d <= bestDist) {
+        bestDist = d;
+        best = m;
+      }
+    }
+    return best;
+  }
+
+  public startDuelWithRival(rivalId: string, stakeStones = 5): boolean {
+    if (this.activeDuel && !this.activeDuel.finished) {
+      this.showToast('Bạn đang trong một trận thách đấu 1v1!');
+      return false;
+    }
+    const rival = this.roamingMasters.find((r) => r.id === rivalId);
+    if (!rival) return false;
+    if (this.rpg.spiritStones < stakeStones) {
+      this.showToast(`Cần ${stakeStones} linh thạch để cược solo 1v1 với ${rival.name}.`);
+      return false;
+    }
+    this.rpg.spiritStones -= stakeStones;
+    this.activeDuel = createDuelState(rival, stakeStones);
+    this.duelTickAccum = 0;
+    this.persistRpg();
+    this.showToast(`Thách đấu 1v1 với ${rival.name}! Câu cá to nhất trong 45 giây!`);
+    this.emitHud(true);
+    return true;
+  }
+
+  public claimDuelReward(): boolean {
+    const d = this.activeDuel;
+    if (!d || !d.finished || d.rewardClaimed) return false;
+    if (d.winner === 'player') {
+      this.rpg.spiritStones += d.stakeStones * 2 + 6;
+      this.rpg.duelWins += 1;
+      this.rpg.cultivation.xp += 350;
+      this.showToast(`CHIẾN THẮNG ${d.rivalName}! Nhận +${d.stakeStones * 2 + 6} linh thạch & +350 Tu Vi!`);
+      this.audio.playCatch(true);
+    } else if (d.winner === 'draw') {
+      this.rpg.spiritStones += d.stakeStones;
+      this.showToast(`Hoà với ${d.rivalName}! Hoàn lại ${d.stakeStones} linh thạch.`);
+    } else {
+      this.showToast(`${d.rivalName} thắng lượt này. Luyện thêm công pháp rồi tái đấu nhé!`);
+    }
+    d.rewardClaimed = true;
+    this.activeDuel = null;
+    this.persistRpg();
+    this.emitHud(true);
+    return true;
+  }
+
+  public toggleMute(): void {
+    this.audio.setMuted(!this.audio.muted);
+    this.emitHud(true);
+  }
+
+  public triggerWave(): void {
+    this.audio.playWave();
+    this.playerEmote = 'Xin chào!';
+    this.playerEmoteTimer = 2.4;
+    this.callbacks.onEmitPeerPacket({
+      type: 'wave',
+      x: this.playerX,
+      y: this.playerY,
+      facing: this.facing,
+      moving: this.moving,
+      fishingPhase: this.fishingPhase,
+      bobberX: this.bobberX,
+      bobberY: this.bobberY,
+      name: this.localPlayerName,
+      colorVariant: 0,
+    });
+  }
+
+  public dismissCatch(): void {
+    if (this.fishingPhase === 'caught' || this.fishingPhase === 'escaped') {
+      this.resetFishingState();
+      this.emitHud(true);
+    }
+  }
+
+  public getWorldSeed(): string {
+    return this.gen.seed;
+  }
+
+  public applyRemotePeer(peer: RemotePeerState): void {
+    const existing = this.remotePeers.get(peer.id);
+    if (existing) {
+      existing.name = peer.name;
+      existing.x = peer.x;
+      existing.y = peer.y;
+      existing.facing = peer.facing;
+      existing.moving = peer.moving;
+      existing.fishingPhase = peer.fishingPhase;
+      existing.bobberX = peer.bobberX;
+      existing.bobberY = peer.bobberY;
+      existing.colorVariant = peer.colorVariant;
+      if (peer.lastCatchName) {
+        existing.lastCatchName = peer.lastCatchName;
+        existing.lastCatchAt = peer.lastCatchAt;
+        this.showToast(`${peer.name} vừa câu được ${peer.lastCatchName}!`);
+      }
+      if (peer.emote) {
+        existing.emote = peer.emote;
+        existing.emoteAt = peer.emoteAt;
+      }
+      existing.updatedAt = peer.updatedAt;
+    } else {
+      this.remotePeers.set(peer.id, {
+        ...peer,
+        renderX: peer.x,
+        renderY: peer.y,
+      });
+    }
+  }
+
+  public removeRemotePeer(peerId: string): void {
+    this.remotePeers.delete(peerId);
+  }
+
+  // --- Helpers ---
+  private resetFishingState(): void {
+    this.fishingPhase = 'idle';
+    this.castCharge = 0;
+    this.activeFish = null;
+    this.reelProgress = 0;
+    this.reelTension = 0;
+    this.fishThrashing = false;
+  }
+
+  private showToast(msg: string): void {
+    this.toastText = msg;
+    this.toastTimer = 2.6;
+  }
+
+  private spawnRipple(x: number, y: number, maxR = 1.0, color = '#e3f7f4'): void {
+    for (const rp of this.ripples) {
+      if (!rp.active) {
+        rp.active = true;
+        rp.x = x;
+        rp.y = y;
+        rp.r = 0.08;
+        rp.maxR = maxR;
+        rp.alpha = 0.9;
+        rp.color = color;
+        return;
+      }
+    }
+  }
+
+  private spawnSplashBurst(x: number, y: number, count: number, color = '#dff7f4'): void {
+    let spawned = 0;
+    for (const p of this.particles) {
+      if (p.active) continue;
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 0.6 + Math.random() * 1.6;
+      p.active = true;
+      p.kind = 'splash';
+      p.x = x;
+      p.y = y;
+      p.z = 0.05;
+      p.vx = Math.cos(ang) * spd;
+      p.vy = Math.sin(ang) * spd;
+      p.vz = 1.8 + Math.random() * 1.5;
+      p.life = 0;
+      p.maxLife = 0.42 + Math.random() * 0.25;
+      p.size = 2 + Math.floor(Math.random() * 2);
+      p.color = color;
+      spawned++;
+      if (spawned >= count) return;
+    }
+  }
+
+  private seedAmbientLeaves(): void {
+    for (let i = 0; i < 18; i++) {
+      const p = this.particles[i];
+      p.active = true;
+      p.kind = 'leaf';
+      p.x = this.camX + (Math.random() - 0.5) * 26;
+      p.y = this.camY + (Math.random() - 0.5) * 16;
+      p.z = 1.2 + Math.random() * 2.2;
+      p.vx = 0.35 + Math.random() * 0.28;
+      p.vy = 0.16 + Math.random() * 0.18;
+      p.vz = -0.18;
+      p.life = Math.random() * 4;
+      p.maxLife = 5 + Math.random() * 4;
+      p.size = 3;
+      p.color = i % 3 === 0 ? '#a8cc78' : i % 3 === 1 ? '#f0ced6' : '#7ea85d';
+    }
+  }
+
+  private getFacingVec(): [number, number] {
+    switch (this.facing) {
+      case 'up':
+        return [0, -1];
+      case 'down':
+        return [0, 1];
+      case 'left':
+        return [-1, 0];
+      case 'right':
+        return [1, 0];
+    }
+  }
+
+  private beginCastCharge(): void {
+    const dir = this.getFacingVec();
+    const nearby = this.findActiveWaterTarget(this.playerX, this.playerY, this.facing, 6.2);
+    if (!nearby) {
+      this.showToast('Hãy bước tới gần bờ hồ, dòng suối hoặc mặt nước trong hang.');
+      return;
+    }
+    this.fishingPhase = 'charging';
+    this.castCharge = 0.18;
+    this.chargeDir = 1;
+    this.castOriginX = this.playerX + dir[0] * 0.45;
+    this.castOriginY = this.playerY + dir[1] * 0.45;
+    this.emitHud(true);
+  }
+
+  private releaseCast(): void {
+    const dist = computeCastDistance(this.castCharge, this.rodLevel);
+    let tx: number;
+    let ty: number;
+
+    if (this.pointerActive) {
+      const dx = this.pointerWorldX - this.playerX;
+      const dy = this.pointerWorldY - this.playerY;
+      const len = Math.hypot(dx, dy) || 1;
+      const clampedDist = Math.min(dist, Math.max(1.4, len));
+      tx = this.playerX + (dx / len) * clampedDist;
+      ty = this.playerY + (dy / len) * clampedDist;
+    } else {
+      const [dx, dy] = this.getFacingVec();
+      tx = this.playerX + dx * dist;
+      ty = this.playerY + dy * dist;
+    }
+
+    // If charged point overshot slightly onto land, pull back along ray to find actual water
+    let hab = this.getActiveHabitatAt(tx, ty);
+    if (!hab) {
+      const fallback = this.findActiveWaterTarget(this.playerX, this.playerY, this.facing, 6.2);
+      if (fallback) {
+        tx = fallback.x;
+        ty = fallback.y;
+        hab = fallback.habitat;
+      }
+    }
+
+    if (!hab) {
+      this.resetFishingState();
+      this.showToast('Phao rơi vào bờ đá/cây rồi — thử quay mặt ra mặt nước nhé.');
+      this.emitHud(true);
+      return;
+    }
+
+    this.bobberTargetX = tx;
+    this.bobberTargetY = ty;
+    this.bobberX = this.castOriginX;
+    this.bobberY = this.castOriginY;
+    this.castAnimT = 0;
+    this.activeHabitat = hab;
+    this.fishingPhase = 'casting';
+    this.audio.playCast();
+    this.emitHud(true);
+  }
+
+  private hookFish(): void {
+    const biome = this.getActiveBiomeAt(this.bobberX, this.bobberY);
+    const wDef = getWeatherDef(this.secretRealmSec > 0 ? 'eclipse' : this.weather);
+    const fish = rollFishForHabitat(this.activeHabitat, this.rodLevel, Math.random, biome, this.rpg, wDef.rareMult);
+    this.activeFish = fish;
+    this.fishingPhase = 'reeling';
+    this.reelProgress = 0.28;
+    this.reelTension = 0.2;
+    this.fishThrashing = false;
+    this.fishStunTimer = 0;
+    this.fishSkillCast = rollFishSkillCast(fish.rarity, biome === 'radiation', Math.random);
+    if (this.fishSkillCast) {
+      this.activeVfx.push({
+        x: this.bobberX,
+        y: this.bobberY,
+        color: this.fishSkillCast.id === 'rad_beam' ? '#84cc16' : '#f43f5e',
+        kind: 'fish_cast',
+        life: 0,
+        maxLife: 1.15,
+        label: this.fishSkillCast.name,
+      });
+      this.damageAnglerHp(biome === 'radiation' ? 5 : 2, this.fishSkillCast.name);
+      this.showToast(`Cảnh báo! Cá tung chiêu ${this.fishSkillCast.name} — nhấn [Q] phản công!`);
+    }
+    const path = getCultivationPath(this.rpg.cultivation.pathId);
+    const slowMult = path ? 1 + path.thrashSlow : 1;
+    this.thrashTimer = (0.8 + Math.random() * 0.9) * slowMult;
+    this.shake = 0.25;
+    this.spawnRipple(this.bobberX, this.bobberY, 1.35, '#ffffff');
+    this.spawnSplashBurst(this.bobberX, this.bobberY, 9, '#e7faf6');
+    this.audio.playSplash();
+    this.emitHud(true);
+  }
+
+  private completeCatch(): void {
+    if (!this.activeFish) return;
+    const biome = this.getActiveBiomeAt(this.bobberX, this.bobberY);
+    const radLv = this.worldLayer === 'radiation' ? this.rpg.radiationLevel : undefined;
+    const record = buildCatchRecord(
+      this.activeFish,
+      this.activeHabitat,
+      this.caughtCounts,
+      this.bestWeights,
+      Math.random,
+      biome,
+      this.rpg,
+      radLv
+    );
+    this.coins += record.coinsEarned;
+    this.totalCaught += 1;
+    this.caughtCounts[record.species.id] = (this.caughtCounts[record.species.id] ?? 0) + 1;
+    const prevBest = this.bestWeights[record.species.id] ?? 0;
+    if (record.weightKg > prevBest) {
+      this.bestWeights[record.species.id] = record.weightKg;
+    }
+
+    // Add to fishBag for market trading
+    const existingBag = this.rpg.fishBag[record.species.id];
+    if (existingBag) {
+      existingBag.qty += 1;
+      existingBag.weightKg = Math.max(existingBag.weightKg, record.weightKg);
+      existingBag.baseValue = Math.max(existingBag.baseValue, Math.round(record.coinsEarned));
+    } else {
+      this.rpg.fishBag[record.species.id] = {
+        speciesId: record.species.id,
+        name: record.species.name,
+        weightKg: record.weightKg,
+        rarity: record.species.rarity,
+        biome,
+        baseValue: Math.round(record.coinsEarned),
+        qty: 1,
+      };
+    }
+
+    // Grant Tu Vi XP with automatic infinite breakthrough!
+    this.grantCultivationXp(record.xpEarned);
+    // Consume 1 charge from active food buffs & active matching treasure map
+    this.rpg.activeBuffs = this.rpg.activeBuffs
+      .map((b) => ({ ...b, remainingCatches: b.remainingCatches - 1 }))
+      .filter((b) => b.remainingCatches > 0);
+    if (this.rpg.activeMapId) {
+      const activeMap = TREASURE_MAPS.find((m) => m.id === this.rpg.activeMapId);
+      if (activeMap && activeMap.biome === biome && (this.rpg.ownedMaps[activeMap.id] ?? 0) > 0) {
+        this.rpg.ownedMaps[activeMap.id] -= 1;
+        if (this.rpg.ownedMaps[activeMap.id] <= 0) {
+          delete this.rpg.ownedMaps[activeMap.id];
+          this.rpg.activeMapId = null;
+        }
+      }
+    }
+
+    // Unlock higher Radiation Lakes on successful catch!
+    if (radLv && radLv >= this.rpg.maxUnlockedRadLevel && this.rpg.maxUnlockedRadLevel < 100) {
+      this.rpg.maxUnlockedRadLevel = Math.min(100, radLv + 2);
+      this.showToast(`Đã mở khoá Hồ Phóng Xạ đến Cấp ${this.rpg.maxUnlockedRadLevel}!`);
+    }
+
+    // Advance quests
+    for (const qp of this.rpg.quests) {
+      if (qp.claimed) continue;
+      if (qp.quest.kind === 'catch_count') qp.current += 1;
+      else if (qp.quest.kind === 'catch_biome' && qp.quest.biome === biome) qp.current += 1;
+      else if (qp.quest.kind === 'catch_weight') qp.current = Math.max(qp.current, Math.floor(record.weightKg));
+      else if (qp.quest.kind === 'radiation_level') qp.current = Math.max(qp.current, this.rpg.maxUnlockedRadLevel);
+    }
+
+    // Record live AI Tournament score if active
+    if (this.activeTournament && !this.activeTournament.finished) {
+      this.activeTournament = recordPlayerContestCatch(this.activeTournament, record);
+    }
+
+    // Apply weather, Secret Realm, Live Bait, and Pet XP multipliers!
+    const wDef = getWeatherDef(this.weather);
+    const pet = getPetById(this.rpg.activePetId);
+    const secretMult = this.secretRealmSec > 0 ? 3 : 1;
+    const bonusXp = Math.round(record.xpEarned * (wDef.xpMult * secretMult * (pet?.xpBonus ?? 1) - 1));
+    if (bonusXp > 0) {
+      this.rpg.cultivation.xp += bonusXp;
+      record.xpEarned += bonusXp;
+    }
+    const baitBonus = getLiveBaitBonus(this.rpg);
+    if (this.rpg.liveBait && this.rpg.liveBait.charges > 0) {
+      record.weightKg = Number((record.weightKg * baitBonus.weightMult).toFixed(2));
+      this.rpg.liveBait.charges -= 1;
+      if (this.rpg.liveBait.charges <= 0) this.rpg.liveBait = null;
+    }
+
+    // Check Relic / Mystery Catch!
+    const relic = rollRelicLoot(this.weather, this.secretRealmSec > 0 || this.activeHabitat === 'hidden_canopy_pond');
+    this.lastRelic = relic;
+    if (relic) {
+      if (relic.kind === 'chest') {
+        const bonusCoins = 120 + Math.round(record.coinsEarned * 1.4);
+        this.coins += bonusCoins;
+        this.rpg.spiritStones += 8;
+      } else if (relic.kind === 'scroll') {
+        this.rpg.cultivation.xp += 320;
+      } else if (relic.kind === 'rod_shard') {
+        this.rpg.rodShards += 1;
+      } else if (relic.kind === 'secret_realm_key') {
+        this.rpg.secretKeys += 1;
+      } else if (relic.kind === 'pet_egg') {
+        const unowned = PET_COMPANIONS.filter((p) => !this.rpg.ownedPets.includes(p.id));
+        const pick = unowned[0] ?? PET_COMPANIONS[0];
+        if (!this.rpg.ownedPets.includes(pick.id)) {
+          this.rpg.ownedPets.push(pick.id);
+        }
+        this.rpg.activePetId = pick.id;
+      }
+      this.showToast(`VỚT TRÚNG DỊ VẬT: ${relic.name}! ${relic.detail}`);
+    }
+
+    // Check 1v1 Duel score update
+    if (this.activeDuel && !this.activeDuel.finished) {
+      const score = computeFishContestScore(record);
+      this.activeDuel.playerBestScore = Math.max(this.activeDuel.playerBestScore, score);
+    }
+
+    // Check Tribulation completion!
+    if (this.tribulation?.active) {
+      this.tribulation.caughtFish = true;
+      const adv = advanceCultivation(this.rpg.cultivation);
+      if (adv.didAdvance) {
+        this.rpg.cultivation = adv.next;
+      }
+      this.rpg.spiritStones += 25;
+      this.tribulation = null;
+      this.audio.playCatch(true);
+      this.shake = 0.6;
+      this.showToast(`VƯỢT THIÊN KIẾP THÀNH CÔNG! Đạt ${formatRealmLabel(this.rpg.cultivation)} (+25 linh thạch)!`);
+    }
+
+    // Bonus rewards for conquering a Vạn Cân multi-angler Raid Boss!
+    if (record.species.isRaidBoss) {
+      const teamStones = (record.species.minAnglersRequired ?? 2) * 14;
+      this.rpg.spiritStones += teamStones;
+      this.rpg.rodShards += 1;
+      for (const m of this.roamingMasters) {
+        if (m.assistActive) {
+          m.speech = 'Tuyệt đỉnh! Vạn cân lên bờ!';
+          m.speechTimer = 4.2;
+          m.assistActive = false;
+          m.aiState = m.casting ? 'fishing' : 'strolling';
+        }
+      }
+      this.showToast(`CHINH PHỤC VẠN CÂN! ${record.species.name} (${record.weightKg.toFixed(0)} kg) · +${teamStones} linh thạch & +1 Mảnh Cần!`);
+    } else {
+      // Nearby AI reacts to big catches!
+      for (const m of this.roamingMasters) {
+        if (m.layer === this.worldLayer && !m.assistActive && Math.hypot(m.x - this.playerX, m.y - this.playerY) < 12) {
+          if (record.species.rarity === 'epic' || record.species.rarity === 'legendary') {
+            m.speech = 'Cá to quá, bái phục!';
+            m.speechTimer = 3.0;
+          }
+        }
+      }
+      for (const m of this.roamingMasters) {
+        if (m.assistActive) {
+          m.assistActive = false;
+          m.aiState = m.casting ? 'fishing' : 'strolling';
+        }
+      }
+    }
+
+    this.fishSkillCast = null;
+    this.persistRpg();
+    this.lastCatch = record;
+    this.fishingPhase = 'caught';
+    this.resultTimer = 0;
+    const isHighTier =
+      record.species.rarity === 'legendary' ||
+      record.species.rarity === 'epic' ||
+      record.species.rarity === 'rare';
+    this.hitstop = isHighTier ? 0.065 : 0.03;
+    this.shake = record.species.rarity === 'legendary' ? 0.5 : record.species.rarity === 'epic' ? 0.38 : 0.28;
+    this.audio.playCatch(isHighTier);
+    this.spawnSplashBurst(this.bobberX, this.bobberY, 14, biome === 'radiation' ? '#9aff54' : '#fef3c7');
+
+    this.callbacks.onEmitPeerPacket({
+      type: 'catch',
+      x: this.playerX,
+      y: this.playerY,
+      facing: this.facing,
+      moving: false,
+      fishingPhase: 'caught',
+      bobberX: this.bobberX,
+      bobberY: this.bobberY,
+      name: this.localPlayerName,
+      colorVariant: 0,
+      catchName: `${record.species.name} (${record.weightKg}kg)`,
+    });
+    this.emitHud(true);
+  }
+
+  // --- Main Loop ---
+  private startLoop(): void {
+    this.lastTime = performance.now();
+    const tick = (now: number) => {
+      const rawDt = (now - this.lastTime) / 1000;
+      this.lastTime = now;
+      const dt = Math.min(0.05, Math.max(0.001, rawDt));
+
+      this.update(dt);
+      this.render();
+      this.rafId = requestAnimationFrame(tick);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  private update(dt: number): void {
+    this.elapsed += dt;
+
+    if (this.screen === 'paused') {
+      return;
+    }
+
+    // Gentle day/dusk/dawn cycle (full cycle ~8 minutes)
+    this.timeOfDay = (this.timeOfDay + dt * 0.0018) % 1;
+
+    if (this.toastTimer > 0) {
+      this.toastTimer -= dt;
+      if (this.toastTimer <= 0) this.toastText = null;
+    }
+
+    if (this.playerEmoteTimer > 0) {
+      this.playerEmoteTimer -= dt;
+      if (this.playerEmoteTimer <= 0) this.playerEmote = null;
+    }
+
+    if (this.shake > 0) {
+      this.shake = Math.max(0, this.shake - dt * 1.9);
+    }
+
+    if (this.hitstop > 0) {
+      this.hitstop -= dt;
+      this.updateParticles(dt * 0.25);
+      return;
+    }
+
+    if (this.screen === 'title') {
+      // Serene scenic camera glide over the hidden pond & overhanging banyan canopy
+      this.camX = 14.2 + Math.sin(this.elapsed * 0.17) * 2.8;
+      this.camY = 13.6 + Math.cos(this.elapsed * 0.13) * 1.45;
+      this.updateAmbientWaterAndParticles(dt);
+      return;
+    }
+
+    // Movement (allowed when idle)
+    this.moving = false;
+    if (this.fishingPhase === 'idle') {
+      let mx = 0;
+      let my = 0;
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) my -= 1;
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) my += 1;
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) mx -= 1;
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) mx += 1;
+
+      if (mx !== 0 || my !== 0) {
+        const len = Math.hypot(mx, my);
+        mx /= len;
+        my /= len;
+        if (Math.abs(mx) > Math.abs(my)) {
+          this.facing = mx > 0 ? 'right' : 'left';
+        } else {
+          this.facing = my > 0 ? 'down' : 'up';
+        }
+
+        const boatTier = this.rpg.onBoat ? getBoatTier(this.rpg.boatLevel) : null;
+        const speed = 3.85 * (boatTier ? boatTier.speedMult : 1);
+        const nx = this.playerX + mx * speed * dt;
+        const ny = this.playerY + my * speed * dt;
+        if (this.isActiveWalkable(nx, this.playerY)) {
+          this.playerX = nx;
+          this.moving = true;
+        }
+        if (this.isActiveWalkable(this.playerX, ny)) {
+          this.playerY = ny;
+          this.moving = true;
+        }
+        if (this.moving) {
+          this.stepDist += speed * dt;
+          this.stepFootCooldown -= dt;
+          if (this.stepFootCooldown <= 0) {
+            if (this.rpg.onBoat) {
+              this.spawnRipple(this.playerX, this.playerY + 0.15, 0.9, 'rgba(215, 244, 255, 0.65)');
+            } else {
+              this.audio.playFootstep();
+            }
+            this.stepFootCooldown = this.rpg.onBoat ? 0.22 : 0.28;
+          }
+        }
+      }
+    }
+
+    // Live AI Tournament ticker (updates ~2Hz)
+    if (this.activeTournament && !this.activeTournament.finished) {
+      this.tournamentTickAccum += dt;
+      if (this.tournamentTickAccum >= 0.5) {
+        const step = this.tournamentTickAccum;
+        this.tournamentTickAccum = 0;
+        this.activeTournament = tickTournamentState(this.activeTournament, step);
+      }
+    }
+
+    // Dynamic Weather cycle, Skill Cooldown, Secret Realm timer
+    if (this.skillCooldown > 0) this.skillCooldown = Math.max(0, this.skillCooldown - dt);
+    if (this.fishStunTimer > 0) this.fishStunTimer = Math.max(0, this.fishStunTimer - dt);
+    if (this.secretRealmSec > 0) {
+      this.secretRealmSec = Math.max(0, this.secretRealmSec - dt);
+      if (this.secretRealmSec === 0) {
+        this.showToast('Bí Cảnh Ngầm đã khép lại, bạn quay về thế giới thực.');
+      }
+    }
+    this.weatherTimer -= dt;
+    if (this.weatherTimer <= 0 && !this.tribulation?.active && this.secretRealmSec <= 0) {
+      this.weather = pickNextWeather(this.weather);
+      this.weatherTimer = 65 + Math.random() * 45;
+      this.showToast(`Linh triều biến đổi: ${getWeatherDef(this.weather).label}!`);
+    }
+
+    // Live Night Auction ticker
+    this.auctionTickAccum += dt;
+    if (this.auctionTickAccum >= 0.5) {
+      const step = this.auctionTickAccum;
+      this.auctionTickAccum = 0;
+      this.auctionLots = tickAuctionLots(this.auctionLots, step);
+    }
+
+    // Live 1v1 Duel ticker
+    if (this.activeDuel && !this.activeDuel.finished) {
+      this.duelTickAccum += dt;
+      if (this.duelTickAccum >= 0.5) {
+        const step = this.duelTickAccum;
+        this.duelTickAccum = 0;
+        this.activeDuel = tickDuelState(this.activeDuel, step);
+      }
+    }
+
+    // Smart AI Masters brain: ambient fishing cycle, co-op assisting, speech bubbles, and strolling
+    if (this.raidAssistCooldown > 0) this.raidAssistCooldown = Math.max(0, this.raidAssistCooldown - dt);
+    const isReelingBoss = this.fishingPhase === 'reeling' && Boolean(this.activeFish?.isRaidBoss);
+    for (const m of this.roamingMasters) {
+      if (m.speechTimer > 0) {
+        m.speechTimer -= dt;
+        if (m.speechTimer <= 0) m.speech = null;
+      }
+
+      if (m.assistActive) {
+        if (this.fishingPhase !== 'reeling') {
+          m.assistActive = false;
+          m.aiState = m.casting ? 'fishing' : 'strolling';
+          continue;
+        }
+        // Smart contextual shout during raid / intense reeling
+        if (!m.speech && Math.random() < dt * 0.4) {
+          const team = this.getAssistingAnglers();
+          const required = this.activeFish?.minAnglersRequired ?? 1;
+          m.speech = pickAiCoachTip({
+            thrashing: this.fishThrashing,
+            tension: this.reelTension,
+            hasFishSkill: Boolean(this.fishSkillCast),
+            skillReady: this.skillCooldown <= 0,
+            stunned: this.fishStunTimer > 0,
+            missingAnglers: Math.max(0, required - team.count),
+          });
+          m.speechTimer = 2.2;
+        }
+        m.facing = Math.abs(this.bobberX - m.x) > Math.abs(this.bobberY - m.y)
+          ? (this.bobberX > m.x ? 'right' : 'left')
+          : (this.bobberY > m.y ? 'down' : 'up');
+        if (Math.random() < dt * 1.4 && this.worldLayer === m.layer) {
+          this.spawnRipple(this.bobberX, this.bobberY, 0.78, '#ffe7a0');
+        }
+        continue;
+      }
+
+      // Auto-warn when player hooks a Vạn Cân boss solo nearby!
+      if (
+        isReelingBoss &&
+        m.layer === this.worldLayer &&
+        !m.speech &&
+        Math.hypot(m.x - this.playerX, m.y - this.playerY) < 16 &&
+        Math.random() < dt * 0.35
+      ) {
+        m.speech = 'Bấm [H] gọi ta kéo phụ!';
+        m.speechTimer = 2.6;
+      }
+
+      if (m.casting) {
+        m.fishTimer -= dt;
+        if (m.fishTimer <= 0) {
+          if (m.aiState === 'fishing') {
+            m.aiState = 'fighting';
+            m.fishTimer = 2.8 + Math.random() * 2.4;
+            if (m.layer === this.worldLayer && m.bobberX !== undefined && m.bobberY !== undefined) {
+              this.spawnRipple(m.bobberX, m.bobberY, 1.05, '#ffe7a0');
+            }
+            if (Math.random() < 0.55) {
+              m.speech = 'Cắn câu rồi!';
+              m.speechTimer = 2.0;
+            }
+          } else {
+            m.aiState = 'fishing';
+            m.catchesCount += 1;
+            const kg = (0.8 + Math.random() * (m.realmIndex * 2.4 + 4.5)).toFixed(1);
+            m.speech = `+${kg} kg!`;
+            m.speechTimer = 2.4;
+            m.fishTimer = 6.5 + Math.random() * 5.5;
+            if (m.layer === this.worldLayer && m.bobberX !== undefined && m.bobberY !== undefined) {
+              this.spawnSplashBurst(m.bobberX, m.bobberY, 6, '#e2f5f2');
+            }
+          }
+        }
+        continue;
+      }
+
+      m.moveTimer -= dt;
+      if (m.moveTimer <= 0) {
+        m.moveTimer = 3.5 + Math.random() * 4;
+        const candX = m.homeX + (Math.random() - 0.5) * 3.5;
+        const candY = m.homeY + (Math.random() - 0.5) * 2.5;
+        if (this.isLayerWalkable(m.layer, candX, candY)) {
+          m.targetX = candX;
+          m.targetY = candY;
+        }
+      }
+      const dx = m.targetX - m.x;
+      const dy = m.targetY - m.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 0.15) {
+        const sp = 1.4 * dt;
+        const nx = m.x + (dx / dist) * sp;
+        const ny = m.y + (dy / dist) * sp;
+        if (this.isLayerWalkable(m.layer, nx, ny)) {
+          m.x = nx;
+          m.y = ny;
+          m.facing = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : dy > 0 ? 'down' : 'up';
+        } else {
+          m.targetX = m.x;
+          m.targetY = m.y;
+        }
+      }
+    }
+
+    // Tribulation lightning bolts!
+    if (this.tribulation?.active) {
+      const tr = this.tribulation;
+      tr.remainingSec = Math.max(0, tr.remainingSec - dt);
+      this.tribBoltSpawnTimer -= dt;
+      if (this.tribBoltSpawnTimer <= 0) {
+        this.tribBoltSpawnTimer = 2.0 + Math.random() * 1.4;
+        tr.bolts.push({
+          x: this.playerX + (Math.random() - 0.5) * 4.5,
+          y: this.playerY + (Math.random() - 0.5) * 3.5,
+          timer: 1.4,
+          maxTimer: 1.4,
+          hitChecked: false,
+        });
+      }
+      for (const b of tr.bolts) {
+        b.timer -= dt;
+        if (b.timer <= 0.18 && !b.hitChecked) {
+          b.hitChecked = true;
+          this.shake = 0.45;
+          this.spawnSplashBurst(b.x, b.y, 12, '#fef08a');
+          if (Math.hypot(this.playerX - b.x, this.playerY - b.y) < 1.15) {
+            this.rpg.stamina = Math.max(5, this.rpg.stamina - 22);
+            this.showToast('Trúng Thiên Lôi (-22 thể lực)! Hãy di chuyển né vòng sét đỏ!');
+          } else {
+            tr.strikesDodged += 1;
+          }
+        }
+      }
+      tr.bolts = tr.bolts.filter((b) => b.timer > 0);
+      if (tr.remainingSec <= 0) {
+        this.tribulation = null;
+        this.showToast('Thiên Kiếp thất bại vì hết giờ — hãy thử lại khi sẵn sàng!');
+      }
+    }
+
+    // Handle fishing actions
+    if (this.spaceJustPressed) {
+      this.spaceJustPressed = false;
+      if (this.fishingPhase === 'idle') {
+        this.beginCastCharge();
+      } else if (this.fishingPhase === 'waiting') {
+        // Pull back line early
+        this.resetFishingState();
+        this.emitHud(true);
+      } else if (this.fishingPhase === 'bite') {
+        this.hookFish();
+      } else if (this.fishingPhase === 'caught' || this.fishingPhase === 'escaped') {
+        this.resetFishingState();
+        this.emitHud(true);
+      }
+    }
+
+    // Advance fishing state machine
+    if (this.fishingPhase === 'charging') {
+      this.castCharge += this.chargeDir * dt * 1.15;
+      if (this.castCharge >= 1) {
+        this.castCharge = 1;
+        this.chargeDir = -1;
+      } else if (this.castCharge <= 0.14) {
+        this.castCharge = 0.14;
+        this.chargeDir = 1;
+      }
+    } else if (this.fishingPhase === 'casting') {
+      this.castAnimT += dt * 2.1;
+      const t = Math.min(1, this.castAnimT);
+      this.bobberX = this.castOriginX + (this.bobberTargetX - this.castOriginX) * t;
+      this.bobberY = this.castOriginY + (this.bobberTargetY - this.castOriginY) * t;
+      if (t >= 1) {
+        this.fishingPhase = 'waiting';
+        const wDef = getWeatherDef(this.secretRealmSec > 0 ? 'eclipse' : this.weather);
+        this.biteTimer = computeBiteDelaySeconds(this.activeHabitat, this.rodLevel, Math.random, this.rpg, wDef.biteSpeedMult);
+        this.spawnRipple(this.bobberX, this.bobberY, 1.15, '#dff7f4');
+        this.spawnSplashBurst(this.bobberX, this.bobberY, 7, '#dff7f4');
+        this.audio.playSplash();
+        this.emitHud(true);
+      }
+    } else if (this.fishingPhase === 'waiting') {
+      // Gentle bobber drift along stream current
+      const tile = this.getActiveTileAt(Math.floor(this.bobberX), Math.floor(this.bobberY));
+      if (tile.flowX !== 0 || tile.flowY !== 0) {
+        const nextX = this.bobberX + tile.flowX * dt * 0.25;
+        const nextY = this.bobberY + tile.flowY * dt * 0.25;
+        if (isWaterTile(this.getActiveTileAt(Math.floor(nextX), Math.floor(nextY)).kind)) {
+          this.bobberX = nextX;
+          this.bobberY = nextY;
+        }
+      }
+      this.biteTimer -= dt;
+      if (this.biteTimer <= 0) {
+        this.fishingPhase = 'bite';
+        this.biteWindow = 2.0;
+        this.audio.playBite();
+        this.spawnRipple(this.bobberX, this.bobberY, 1.45, '#ffe7a0');
+        this.spawnSplashBurst(this.bobberX, this.bobberY, 8, '#fff2c2');
+        this.emitHud(true);
+      }
+    } else if (this.fishingPhase === 'bite') {
+      this.biteWindow -= dt;
+      if (this.biteWindow <= 0) {
+        this.fishingPhase = 'escaped';
+        this.resultTimer = 0;
+        this.showToast('Cá nhả mồi mất rồi — giật cần sớm hơn khi thấy dấu ! nhé.');
+        this.emitHud(true);
+      }
+    } else if (this.fishingPhase === 'reeling' && this.activeFish) {
+      if (this.fishStunTimer > 0) {
+        this.fishThrashing = false;
+      } else {
+        this.thrashTimer -= dt;
+        if (this.thrashTimer <= 0) {
+          this.fishThrashing = !this.fishThrashing;
+          this.thrashTimer = this.fishThrashing
+            ? 0.45 + Math.random() * 0.55 * (1 + this.activeFish.burstRate)
+            : 0.8 + Math.random() * 0.9;
+          if (this.fishThrashing) {
+            this.spawnRipple(this.bobberX, this.bobberY, 1.25, '#f29b7a');
+            this.spawnSplashBurst(this.bobberX, this.bobberY, 6, '#e2f5f2');
+          }
+        }
+      }
+
+      if (this.fishSkillCast) {
+        this.fishSkillCast.remainingSec -= dt;
+        if (this.fishSkillCast.remainingSec <= 0) this.fishSkillCast = null;
+      }
+
+      const radLv = this.worldLayer === 'radiation' ? this.rpg.radiationLevel : undefined;
+      const fishPower = computeFishPowerValue(this.activeFish, this.activeFish.minWeightKg * 1.4, radLv);
+      const playerPower = computePlayerPower(this.rodLevel, this.rpg);
+      const path = getCultivationPath(this.rpg.cultivation.pathId);
+      const skillSlow = this.fishSkillCast ? this.fishSkillCast.pullSlow : 1;
+      const team = this.getAssistingAnglers();
+      const sim = stepReelSimulation({
+        dt: dt * skillSlow,
+        reelingInput: this.actionHeld,
+        progress: this.reelProgress,
+        tension: Math.min(1, this.reelTension + (this.fishSkillCast ? this.fishSkillCast.tensionPush * dt * 0.45 : 0)),
+        thrashing: this.fishThrashing,
+        species: this.activeFish,
+        rodLevel: this.rodLevel,
+        powerRatio: fishPower / playerPower,
+        tensionRelief: path?.tensionRelief ?? 0,
+        activeAnglers: team.count,
+        requiredAnglers: this.activeFish.minAnglersRequired ?? 1,
+      });
+      this.reelProgress = sim.progress;
+      this.reelTension = sim.tension;
+
+      if (this.actionHeld) {
+        this.reelTickTimer -= dt;
+        if (this.reelTickTimer <= 0) {
+          this.audio.playReelTick(this.reelTension);
+          this.reelTickTimer = 0.095;
+          this.spawnRipple(this.bobberX, this.bobberY, 0.72, '#e2f5f2');
+        }
+      }
+
+      // Gently pull bobber closer as fish nears shore
+      const pullBias = this.reelProgress * 0.025;
+      this.bobberX += (this.playerX - this.bobberX) * pullBias;
+      this.bobberY += (this.playerY - this.bobberY) * pullBias;
+
+      if (sim.status === 'caught') {
+        this.completeCatch();
+      } else if (sim.status === 'snapped') {
+        this.fishingPhase = 'escaped';
+        this.resultTimer = 0;
+        this.audio.playSnap();
+        this.shake = 0.35;
+        this.showToast('Đứt dây câu rồi! Hãy thả tay khi mặt nước cuộn đỏ.');
+        this.emitHud(true);
+      } else if (sim.status === 'escaped') {
+        this.fishingPhase = 'escaped';
+        this.resultTimer = 0;
+        this.audio.playSnap();
+        this.showToast('Cá thoát mất khi dây chùng quá lâu.');
+        this.emitHud(true);
+      }
+    } else if (this.fishingPhase === 'escaped') {
+      this.resultTimer += dt;
+      if (this.resultTimer >= 1.2) {
+        this.resetFishingState();
+        this.emitHud(true);
+      }
+    }
+
+    // Smooth camera follow with gentle look-ahead
+    const lookBias = this.fishingPhase === 'idle' ? 0.5 : 1.05;
+    const targetCamX =
+      this.fishingPhase !== 'idle' && this.fishingPhase !== 'charging'
+        ? this.playerX * 0.68 + this.bobberX * 0.32
+        : this.playerX + this.getFacingVec()[0] * lookBias;
+    const targetCamY =
+      this.fishingPhase !== 'idle' && this.fishingPhase !== 'charging'
+        ? this.playerY * 0.68 + this.bobberY * 0.32
+        : this.playerY + this.getFacingVec()[1] * lookBias;
+
+    const damp = 1 - Math.exp(-5.8 * dt);
+    this.camX += (targetCamX - this.camX) * damp;
+    this.camY += (targetCamY - this.camY) * damp;
+
+    // Smooth remote peer interpolation
+    for (const peer of this.remotePeers.values()) {
+      peer.renderX += (peer.x - peer.renderX) * (1 - Math.exp(-10 * dt));
+      peer.renderY += (peer.y - peer.renderY) * (1 - Math.exp(-10 * dt));
+    }
+
+    this.updateAmbientWaterAndParticles(dt);
+
+    // Throttled P2P sync packet (~15Hz)
+    this.peerEmitTimer += dt;
+    if (this.peerEmitTimer >= 0.068) {
+      this.peerEmitTimer = 0;
+      this.callbacks.onEmitPeerPacket({
+        type: 'state',
+        x: Number(this.playerX.toFixed(2)),
+        y: Number(this.playerY.toFixed(2)),
+        facing: this.facing,
+        moving: this.moving,
+        fishingPhase: this.fishingPhase,
+        bobberX: Number(this.bobberX.toFixed(2)),
+        bobberY: Number(this.bobberY.toFixed(2)),
+        name: this.localPlayerName,
+        colorVariant: 0,
+      });
+    }
+
+    // Throttled HUD snapshot update (fast during charge/reel, slow while strolling)
+    this.hudEmitTimer += dt;
+    const hudInterval =
+      this.fishingPhase === 'charging' || this.fishingPhase === 'reeling' ? 0.05 : 0.16;
+    if (this.hudEmitTimer >= hudInterval || this.lastHudPhase !== this.fishingPhase) {
+      this.hudEmitTimer = 0;
+      this.lastHudPhase = this.fishingPhase;
+      this.emitHud(false);
+    }
+  }
+
+  private updateAmbientWaterAndParticles(dt: number): void {
+    this.rippleTimer += dt;
+    if (this.rippleTimer >= 0.65) {
+      this.rippleTimer = 0;
+      const rx = this.camX + (Math.random() - 0.5) * 20;
+      const ry = this.camY + (Math.random() - 0.5) * 12;
+      if (isWaterTile(this.getActiveTileAt(Math.floor(rx), Math.floor(ry)).kind)) {
+        this.spawnRipple(rx, ry, 0.72, this.worldLayer === 'cave' ? 'rgba(130, 240, 232, 0.6)' : 'rgba(220, 248, 242, 0.6)');
+      }
+    }
+
+    for (const rp of this.ripples) {
+      if (!rp.active) continue;
+      rp.r += dt * 0.92;
+      rp.alpha = Math.max(0, 1 - rp.r / rp.maxR);
+      if (rp.r >= rp.maxR) rp.active = false;
+    }
+
+    this.ambientTimer += dt;
+    const isCave = this.worldLayer === 'cave';
+    const isEvening = isCave || this.timeOfDay > 0.62 || this.timeOfDay < 0.12;
+    if (this.ambientTimer >= 0.38) {
+      this.ambientTimer = 0;
+      for (const p of this.particles) {
+        if (p.active) continue;
+        p.active = true;
+        p.kind = isEvening ? 'firefly' : 'leaf';
+        p.x = this.camX + (Math.random() - 0.5) * 26;
+        p.y = this.camY + (Math.random() - 0.5) * 16;
+        p.z = isEvening ? 0.6 + Math.random() * 1.4 : 2.6 + Math.random() * 1.2;
+        p.vx = isEvening ? (Math.random() - 0.5) * 0.4 : 0.42 + Math.random() * 0.3;
+        p.vy = isEvening ? (Math.random() - 0.5) * 0.3 : 0.18 + Math.random() * 0.2;
+        p.vz = isEvening ? (Math.random() - 0.5) * 0.18 : -0.22;
+        p.life = 0;
+        p.maxLife = isEvening ? 3.5 + Math.random() * 3 : 5 + Math.random() * 3;
+        p.size = 3;
+        const biome = this.getActiveBiomeAt(this.camX, this.camY);
+        const leafPalette =
+          biome === 'autumn_maple'
+            ? ['#c44d34', '#dc8732', '#e8b954']
+            : biome === 'bamboo_forest'
+            ? ['#8cc279', '#b5d694', '#6da162']
+            : biome === 'pine_highland'
+            ? ['#4a785c', '#699973', '#b8cbb5']
+            : biome === 'willow_wetland'
+            ? ['#92ba82', '#d7e8d0', '#f0ced6']
+            : ['#98c273', '#b5d48a', '#f0ced6'];
+        p.color = isCave
+          ? Math.random() > 0.45
+            ? '#7cf2e8'
+            : '#c7a4f7'
+          : isEvening
+          ? '#ffe582'
+          : leafPalette[Math.floor(Math.random() * leafPalette.length)];
+        break;
+      }
+    }
+
+    this.updateParticles(dt);
+  }
+
+  private updateParticles(dt: number): void {
+    for (const p of this.particles) {
+      if (!p.active) continue;
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        p.active = false;
+        continue;
+      }
+      if (p.kind === 'splash') {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vz -= 7.2 * dt;
+        p.z += p.vz * dt;
+        if (p.z < 0) {
+          p.active = false;
+        }
+      } else if (p.kind === 'leaf') {
+        p.x += (p.vx + Math.sin(this.elapsed * 1.8 + p.y) * 0.25) * dt;
+        p.y += p.vy * dt;
+        p.z = Math.max(0.1, p.z + p.vz * dt);
+      } else {
+        p.x += (p.vx + Math.sin(this.elapsed * 2.5 + p.life) * 0.35) * dt;
+        p.y += (p.vy + Math.cos(this.elapsed * 2.2 + p.life) * 0.25) * dt;
+      }
+    }
+  }
+
+  private emitHud(force: boolean): void {
+    if (!force && !this.callbacks.onHudUpdate) return;
+    const nearby = this.findActiveWaterTarget(this.playerX, this.playerY, this.facing, 6.2);
+    const biome = this.getActiveBiomeAt(this.playerX, this.playerY);
+    const zoneLabel =
+      this.worldLayer === 'cave' && this.activeCave
+        ? this.activeCave.getZoneLabelAt(this.playerX, this.playerY)
+        : this.worldLayer === 'radiation' && this.activeRadGen
+        ? this.activeRadGen.getZoneLabelAt(this.playerX, this.playerY)
+        : this.worldLayer === 'city' || this.worldLayer === 'ocean'
+        ? this.cityGen.getZoneLabelAt(this.playerX, this.playerY)
+        : this.gen.getZoneLabelAt(this.playerX, this.playerY);
+
+    let nearPortal: HudSnapshot['nearPortal'] = null;
+    if (this.worldLayer === 'surface') {
+      if (Math.hypot(this.playerX - 2.5, this.playerY - 17.5) <= 2.4) {
+        nearPortal = { kind: 'enter_city', caveId: 'city', label: 'Thành Phố Ngư Hải' };
+      } else {
+        const cv = this.gen.findNearbyPortal(this.playerX, this.playerY, 2.3);
+        if (cv) nearPortal = { kind: 'enter_cave', caveId: cv.caveId, label: cv.name };
+      }
+    } else if (this.worldLayer === 'cave' && this.activeCave && this.activeCave.isNearExit(this.playerX, this.playerY, 2.3)) {
+      nearPortal = { kind: 'exit_cave', caveId: this.activeCave.caveId, label: 'Lối lên khu rừng' };
+    } else if (this.worldLayer === 'city') {
+      const spot = this.cityGen.findNearbySpot(this.playerX, this.playerY, 2.8);
+      if (spot) {
+        nearPortal = { kind: spot.kind, caveId: spot.id, label: spot.label };
+      }
+    } else if (this.worldLayer === 'radiation' && this.activeRadGen && this.activeRadGen.isNearExit(this.playerX, this.playerY, 2.6)) {
+      nearPortal = { kind: 'exit_city', caveId: 'rad_exit', label: 'Về Thành Phố Ngư Hải' };
+    }
+
+    const pPower = computePlayerPower(this.rodLevel, this.rpg);
+    const radLv = this.rpg.radiationLevel;
+    const activeFishPower = this.activeFish
+      ? formatBigNumber(
+          computeFishPowerValue(
+            this.activeFish,
+            this.activeFish.minWeightKg * 1.4,
+            this.worldLayer === 'radiation' ? radLv : undefined
+          )
+        )
+      : null;
+
+    this.callbacks.onHudUpdate({
+      screen: this.screen,
+      worldSeed: this.gen.seed,
+      playerX: this.playerX,
+      playerY: this.playerY,
+      worldLayer: this.worldLayer,
+      nearPortal,
+      biome,
+      biomeLabel: BIOME_LABELS[biome],
+      zoneLabel,
+      underCanopy: this.worldLayer === 'surface' && this.gen.isPointUnderCanopy(this.playerX, this.playerY),
+      coins: this.coins,
+      rodLevel: this.rodLevel,
+      totalCaught: this.totalCaught,
+      timeOfDay: this.timeOfDay,
+      fishingPhase: this.fishingPhase,
+      nearWater: nearby !== null,
+      habitatHint: nearby?.habitat ?? null,
+      castCharge: this.castCharge,
+      reelProgress: this.reelProgress,
+      reelTension: this.reelTension,
+      fishThrashing: this.fishThrashing,
+      lastCatch: this.lastCatch,
+      toastText: this.toastText,
+      caughtCounts: { ...this.caughtCounts },
+      bestWeights: { ...this.bestWeights },
+      muted: this.audio.muted,
+      rpg: {
+        ...this.rpg,
+        cultivation: { ...this.rpg.cultivation },
+        ownedMaps: { ...this.rpg.ownedMaps },
+        activeBuffs: this.rpg.activeBuffs.map((b) => ({ ...b })),
+        quests: this.rpg.quests.map((q) => ({ ...q })),
+        fishBag: { ...this.rpg.fishBag },
+        ownedPets: [...this.rpg.ownedPets],
+        sanctuaryPond: [...this.rpg.sanctuaryPond],
+        mutants: [...this.rpg.mutants],
+      },
+      playerPowerDisplay: formatBigNumber(pPower),
+      radFishPowerDisplay: formatBigNumber(getRadiationLakePower(radLv)),
+      activeFishPowerDisplay: activeFishPower,
+      realmLabel: formatRealmLabel(this.rpg.cultivation),
+      nextXpReq: getXpRequiredForStage(this.rpg.cultivation),
+      activeTournament: this.activeTournament ? { ...this.activeTournament, standings: [...this.activeTournament.standings] } : null,
+      onBoat: this.rpg.onBoat,
+      nearBoatDock: (this.worldLayer === 'city' || this.worldLayer === 'ocean') && this.cityGen.isNearBoatDock(this.playerX, this.playerY),
+      weather: this.weather,
+      weatherLabel: getWeatherDef(this.weather).label,
+      skillName: getSkillForPath(this.rpg.cultivation.pathId).name,
+      skillCooldown: this.skillCooldown,
+      skillMaxCooldown: getSkillForPath(this.rpg.cultivation.pathId).cooldownSec,
+      fishSkillCast: this.fishSkillCast ? { ...this.fishSkillCast } : null,
+      lastRelic: this.lastRelic,
+      secretRealmSec: this.secretRealmSec,
+      tribulation: this.tribulation ? { ...this.tribulation, bolts: [...this.tribulation.bolts] } : null,
+      auctionLots: this.auctionLots.map((l) => ({ ...l })),
+      nearAiRival: this.findNearbyAiRival(3.4),
+      activeDuel: this.activeDuel ? { ...this.activeDuel } : null,
+      activeRaidInfo: this.fishingPhase === 'reeling' && this.activeFish
+        ? (() => {
+            const team = this.getAssistingAnglers();
+            const minReq = this.activeFish.minAnglersRequired ?? 1;
+            const estWeightKg = Math.round((this.activeFish.minWeightKg + this.activeFish.maxWeightKg) * 0.5);
+            const coachTip = pickAiCoachTip({
+              thrashing: this.fishThrashing,
+              tension: this.reelTension,
+              hasFishSkill: Boolean(this.fishSkillCast),
+              skillReady: this.skillCooldown <= 0,
+              stunned: this.fishStunTimer > 0,
+              missingAnglers: Math.max(0, minReq - team.count),
+            });
+            return {
+              fishName: this.activeFish.name,
+              isRaidBoss: Boolean(this.activeFish.isRaidBoss),
+              minAnglersRequired: minReq,
+              activeAnglers: team.count,
+              helperNames: team.names,
+              estWeightKg,
+              coachTip,
+              assistCooldown: this.raidAssistCooldown,
+            };
+          })()
+        : null,
+    });
+  }
+
+  // --- Rendering ---
+  private worldToScreen(wx: number, wy: number, shakeX: number, shakeY: number): [number, number] {
+    return [
+      (wx - this.camX) * TILE_SCREEN + this.viewW / 2 + shakeX,
+      (wy - this.camY) * TILE_SCREEN + this.viewH / 2 + shakeY,
+    ];
+  }
+
+  private render(): void {
+    const ctx = this.ctx;
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = this.worldLayer === 'cave' ? '#12111a' : '#18241d';
+    ctx.fillRect(0, 0, this.viewW, this.viewH);
+
+    const shakeMag = this.shake * this.shake * 10;
+    const shakeX = shakeMag > 0.1 ? (Math.random() - 0.5) * shakeMag : 0;
+    const shakeY = shakeMag > 0.1 ? (Math.random() - 0.5) * shakeMag : 0;
+
+    const halfTilesX = this.viewW / (2 * TILE_SCREEN) + 2;
+    const halfTilesY = this.viewH / (2 * TILE_SCREEN) + 2;
+    const minTX = Math.floor(this.camX - halfTilesX);
+    const maxTX = Math.ceil(this.camX + halfTilesX);
+    const minTY = Math.floor(this.camY - halfTilesY);
+    const maxTY = Math.ceil(this.camY + halfTilesY);
+
+    // Extra wide canopy margin so colossal emergent crowns (scale ~2.5) never pop out!
+    const minCX = Math.floor((minTX - 10) / CHUNK_SIZE);
+    const maxCX = Math.floor((maxTX + 10) / CHUNK_SIZE);
+    const minCY = Math.floor((minTY - 10) / CHUNK_SIZE);
+    const maxCY = Math.floor((maxTY + 10) / CHUNK_SIZE);
+
+    const drawChunkMinCX = Math.floor(minTX / CHUNK_SIZE);
+    const drawChunkMaxCX = Math.floor(maxTX / CHUNK_SIZE);
+    const drawChunkMinCY = Math.floor(minTY / CHUNK_SIZE);
+    const drawChunkMaxCY = Math.floor(maxTY / CHUNK_SIZE);
+
+    // 1. Pre-baked 16x16 Ground & Water Chunks + Animated Water Shimmers
+    const chunkScreenPx = CHUNK_SIZE * TILE_SCREEN;
+    for (let cy = drawChunkMinCY; cy <= drawChunkMaxCY; cy++) {
+      for (let cx = drawChunkMinCX; cx <= drawChunkMaxCX; cx++) {
+        const baked = this.getBakedChunk(cx, cy);
+        const [csx, csy] = this.worldToScreen(cx * CHUNK_SIZE, cy * CHUNK_SIZE, shakeX, shakeY);
+        ctx.drawImage(baked.canvas, Math.floor(csx), Math.floor(csy), chunkScreenPx + 1, chunkScreenPx + 1);
+
+        // Animated water shimmer & directional stream currents (only actual water tiles)
+        for (const wt of baked.waterTiles) {
+          const sx = csx + wt.lx * TILE_SCREEN;
+          const sy = csy + wt.ly * TILE_SCREEN;
+          if (wt.isStream) {
+            const phase = (this.elapsed * 1.4 + wt.tx * 0.4 + wt.ty * 0.3) % 1;
+            const fx = wt.flowX || 0.7;
+            const fy = wt.flowY || 0.4;
+            const lx = sx + TILE_SCREEN * (0.2 + phase * 0.6 * Math.sign(fx || 1));
+            const ly = sy + TILE_SCREEN * (0.3 + phase * 0.4 * Math.sign(fy || 1));
+            ctx.fillStyle = this.worldLayer === 'cave' ? 'rgba(130, 232, 238, 0.38)' : 'rgba(220, 248, 245, 0.34)';
+            ctx.fillRect(Math.floor(lx), Math.floor(ly), Math.max(4, Math.abs(fx) * 14), 3);
+          } else {
+            const glint = Math.sin(this.elapsed * 1.8 + wt.tx * 1.3 + wt.ty * 0.9);
+            if (glint > 0.78) {
+              ctx.fillStyle = this.worldLayer === 'cave' ? 'rgba(135, 245, 240, 0.34)' : 'rgba(218, 245, 238, 0.3)';
+              ctx.fillRect(
+                Math.floor(sx + 10 + wt.variant * 8),
+                Math.floor(sy + 14 + wt.variant * 6),
+                10,
+                3
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Water Ripples
+    for (const rp of this.ripples) {
+      if (!rp.active) continue;
+      const [sx, sy] = this.worldToScreen(rp.x, rp.y, shakeX, shakeY);
+      ctx.strokeStyle = rp.color;
+      ctx.globalAlpha = rp.alpha * 0.75;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, rp.r * TILE_SCREEN * 0.68, rp.r * TILE_SCREEN * 0.44, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // 3. Collect Props + Trunks + Characters for Y-sorting
+    const drawItems: { y: number; draw: () => void }[] = [];
+    const overheadCanopies: WorldProp[] = [];
+
+    for (let cy = minCY; cy <= maxCY; cy++) {
+      for (let cx = minCX; cx <= maxCX; cx++) {
+        const chunk = this.getActiveChunk(cx, cy);
+        for (const p of chunk.props) {
+          if (p.x < minTX - 9 || p.x > maxTX + 9 || p.y < minTY - 9 || p.y > maxTY + 9) {
+            continue;
+          }
+          if (p.canopyRadius > 0) {
+            overheadCanopies.push(p);
+          }
+
+          // Water-surface props stay flat under characters
+          const isFlat = p.kind === 'lily_pad' || p.kind === 'lotus' || p.kind === 'stepping_stone';
+          drawItems.push({
+            y: isFlat ? p.y - 10 : p.y,
+            draw: () => this.drawWorldProp(p, shakeX, shakeY),
+          });
+        }
+      }
+    }
+
+    // Local Player
+    drawItems.push({
+      y: this.playerY,
+      draw: () =>
+        this.drawAngler(
+          this.playerX,
+          this.playerY,
+          this.facing,
+          this.moving,
+          0,
+          this.screen === 'playing' && this.remotePeers.size > 0 ? this.localPlayerName : null,
+          this.fishingPhase,
+          this.bobberX,
+          this.bobberY,
+          this.playerEmote,
+          shakeX,
+          shakeY,
+          true
+        ),
+    });
+
+    // Remote P2P Players
+    for (const peer of this.remotePeers.values()) {
+      drawItems.push({
+        y: peer.renderY,
+        draw: () =>
+          this.drawAngler(
+            peer.renderX,
+            peer.renderY,
+            peer.facing,
+            peer.moving,
+            (peer.colorVariant % 3) + 1,
+            peer.name,
+            peer.fishingPhase,
+            peer.bobberX,
+            peer.bobberY,
+            peer.emoteAt && Date.now() - peer.emoteAt < 2500 ? peer.emote ?? null : null,
+            shakeX,
+            shakeY,
+            false
+          ),
+      });
+    }
+
+    // Roaming AI Masters in current world layer (verified water bobber + smart speech + co-op raid assist line!)
+    for (const m of this.roamingMasters) {
+      if (m.layer !== this.worldLayer) continue;
+      const isAssistingPlayer = m.assistActive && this.fishingPhase === 'reeling';
+      const validBobber =
+        isAssistingPlayer ||
+        (m.casting &&
+          m.bobberX !== undefined &&
+          m.bobberY !== undefined &&
+          isWaterTile(this.getActiveTileAt(Math.floor(m.bobberX), Math.floor(m.bobberY)).kind));
+      const bx = isAssistingPlayer ? this.bobberX : (m.bobberX as number);
+      const by = isAssistingPlayer ? this.bobberY : (m.bobberY as number);
+      drawItems.push({
+        y: m.y,
+        draw: () =>
+          this.drawAngler(
+            m.x,
+            m.y,
+            m.facing,
+            !m.casting && !isAssistingPlayer && Math.hypot(m.targetX - m.x, m.targetY - m.y) > 0.2,
+            (m.realmIndex % 3) + 1,
+            m.name,
+            isAssistingPlayer ? 'reeling' : validBobber ? (m.aiState === 'fighting' ? 'reeling' : 'waiting') : 'idle',
+            validBobber ? bx : m.x,
+            validBobber ? by : m.y,
+            m.speech,
+            shakeX,
+            shakeY,
+            false
+          ),
+      });
+    }
+
+    drawItems.sort((a, b) => a.y - b.y);
+    for (const item of drawItems) {
+      item.draw();
+    }
+
+    // Active Pet Companion orbiting gently beside local player
+    const activePet = getPetById(this.rpg.activePetId);
+    if (activePet) {
+      const px = this.playerX - 0.85 + Math.cos(this.elapsed * 2.2) * 0.25;
+      const py = this.playerY - 0.55 + Math.sin(this.elapsed * 3.1) * 0.2;
+      const [sx, sy] = this.worldToScreen(px, py, shakeX, shakeY);
+      ctx.fillStyle = activePet.glowColor;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = activePet.color;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(sx - 2, sy - 2, 2, 2);
+      ctx.fillRect(sx + 2, sy - 2, 2, 2);
+    }
+
+    // Tribulation warning rings & lightning strikes
+    if (this.tribulation?.active) {
+      for (const b of this.tribulation.bolts) {
+        const [bx, by] = this.worldToScreen(b.x, b.y, shakeX, shakeY);
+        const pct = 1 - b.timer / b.maxTimer;
+        ctx.strokeStyle = 'rgba(255, 84, 66, 0.9)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(bx, by, 44, 22, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = `rgba(255, 110, 60, ${0.15 + pct * 0.35})`;
+        ctx.beginPath();
+        ctx.ellipse(bx, by, 44 * pct, 22 * pct, 0, 0, Math.PI * 2);
+        ctx.fill();
+        if (b.timer < 0.22) {
+          ctx.fillStyle = 'rgba(255, 250, 180, 0.95)';
+          ctx.fillRect(bx - 10, by - 460, 20, 460);
+        }
+      }
+    }
+
+    // 4. Overhead Ancient Tree Canopies (softly fade when player walks underneath!)
+    for (const tree of overheadCanopies) {
+      this.drawCanopy(tree, shakeX, shakeY);
+    }
+
+    // 5. Fishing World-Space UI (cast arc & charge/bite/reel bar right beside bobber/player)
+    if (this.screen === 'playing') {
+      this.drawFishingWorldCues(shakeX, shakeY);
+    }
+
+    // 6. Ambient Particles (splash droplets, drifting petals/leaves, evening fireflies)
+    for (const p of this.particles) {
+      if (!p.active) continue;
+      const [sx, sy] = this.worldToScreen(p.x, p.y - p.z * 0.65, shakeX, shakeY);
+      const fade = p.kind === 'firefly'
+        ? 0.45 + 0.55 * Math.sin(this.elapsed * 5 + p.life * 3)
+        : Math.min(1, (1 - p.life / p.maxLife) * 1.4);
+      ctx.globalAlpha = Math.max(0, fade);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(Math.floor(sx), Math.floor(sy), p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+
+    // 7. Gentle Sunlight & Day/Dusk Atmospheric Tint
+    this.drawAtmosphere();
+
+    // 8. Dynamic Weather Overlay (Sương mù, Mưa sao băng, Nhật thực, Bão phóng xạ)
+    const wDef = getWeatherDef(this.weather);
+    if (this.weather !== 'clear') {
+      ctx.fillStyle = wDef.overlayColor;
+      ctx.fillRect(0, 0, this.viewW, this.viewH);
+      if (this.weather === 'meteor') {
+        ctx.strokeStyle = 'rgba(255, 244, 175, 0.72)';
+        ctx.lineWidth = 2;
+        for (let i = 0; i < 6; i++) {
+          const sx = ((this.elapsed * 260 + i * 240) % (this.viewW + 180)) - 90;
+          const sy = ((this.elapsed * 180 + i * 165) % (this.viewH + 120)) - 60;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(sx - 26, sy - 18);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  private drawWorldProp(p: WorldProp, shakeX: number, shakeY: number): void {
+    const ctx = this.ctx;
+    const [sx, sy] = this.worldToScreen(p.x, p.y, shakeX, shakeY);
+
+    if (p.canopyRadius > 0) {
+      // Overhead veil tree concealing a hidden pond has no trunk in the water!
+      if (p.isHiddenCover && p.solidRadius === 0) return;
+      const style =
+        p.kind === 'ancient_banyan'
+          ? 'banyan'
+          : p.kind === 'willow'
+          ? 'willow'
+          : p.kind === 'pine'
+          ? 'pine'
+          : p.kind === 'bamboo'
+          ? 'bamboo'
+          : p.kind === 'maple'
+          ? 'maple'
+          : 'oak';
+      const trunk = this.atlas.trunks.get(style);
+      if (!trunk) return;
+      const w = trunk.width * ZOOM * p.scale * 0.72;
+      const h = trunk.height * ZOOM * p.scale * 0.72;
+      ctx.drawImage(trunk, Math.floor(sx - w / 2), Math.floor(sy - h + 10), Math.floor(w), Math.floor(h));
+      return;
+    }
+
+    const sprite = this.atlas.props.get(p.kind);
+    if (!sprite) return;
+    const sway =
+      p.kind === 'reed' || p.kind === 'fern' || p.kind === 'bush'
+        ? Math.sin(this.elapsed * 2.1 + p.swayOffset) * 2
+        : p.kind === 'lily_pad' || p.kind === 'lotus'
+        ? Math.sin(this.elapsed * 1.4 + p.swayOffset) * 1.5
+        : 0;
+    const w = sprite.width * ZOOM * p.scale * 0.86;
+    const h = sprite.height * ZOOM * p.scale * 0.86;
+    ctx.drawImage(sprite, Math.floor(sx - w / 2 + sway), Math.floor(sy - h / 2), Math.floor(w), Math.floor(h));
+
+    // Warm cached lantern & crystal glow
+    if (p.kind === 'lantern' || p.kind === 'cave_lantern') {
+      ctx.globalAlpha = this.worldLayer === 'cave' || this.timeOfDay > 0.58 || this.timeOfDay < 0.16 ? 0.9 : 0.35;
+      ctx.drawImage(this.lanternGlowCanvas, Math.floor(sx - 80), Math.floor(sy - 86));
+      ctx.globalAlpha = 1;
+    } else if (p.kind === 'crystal_cluster' || p.kind === 'glow_mushroom') {
+      ctx.globalAlpha = p.kind === 'crystal_cluster' ? 0.72 : 0.45;
+      ctx.drawImage(this.crystalGlowCanvas, Math.floor(sx - 70), Math.floor(sy - 72));
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  private getBakedChunk(cx: number, cy: number) {
+    const chunk = this.getActiveChunk(cx, cy);
+    const cache =
+      this.worldLayer === 'cave'
+        ? this.caveBakedChunks
+        : this.worldLayer === 'radiation'
+        ? this.radBakedChunks
+        : this.worldLayer === 'city' || this.worldLayer === 'ocean'
+        ? this.cityBakedChunks
+        : this.bakedChunks;
+    const existing = cache.get(chunk.key);
+    if (existing) return existing;
+
+    const c = document.createElement('canvas');
+    c.width = CHUNK_SIZE * TILE_PX;
+    c.height = CHUNK_SIZE * TILE_PX;
+    const g = c.getContext('2d')!;
+    g.imageSmoothingEnabled = false;
+
+    const waterTiles: {
+      tx: number;
+      ty: number;
+      lx: number;
+      ly: number;
+      isStream: boolean;
+      flowX: number;
+      flowY: number;
+      variant: number;
+    }[] = [];
+
+    for (let ly = 0; ly < CHUNK_SIZE; ly++) {
+      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+        const tile = chunk.tiles[ly * CHUNK_SIZE + lx];
+        const sprite = this.atlas.tiles.get(`${tile.kind}_${tile.variant}`);
+        if (sprite) {
+          g.drawImage(sprite, lx * TILE_PX, ly * TILE_PX);
+        }
+        if (tile.shade > 0.06) {
+          g.fillStyle = `rgba(14, 30, 20, ${(tile.shade * 0.34).toFixed(3)})`;
+          g.fillRect(lx * TILE_PX, ly * TILE_PX, TILE_PX, TILE_PX);
+        }
+        if (isWaterTile(tile.kind)) {
+          waterTiles.push({
+            tx: cx * CHUNK_SIZE + lx,
+            ty: cy * CHUNK_SIZE + ly,
+            lx,
+            ly,
+            isStream:
+              tile.kind === 'stream_shallow' ||
+              tile.kind === 'stream_deep' ||
+              tile.kind === 'cave_deep_water',
+            flowX: tile.flowX,
+            flowY: tile.flowY,
+            variant: tile.variant,
+          });
+        }
+      }
+    }
+
+    const baked = { canvas: c, waterTiles };
+    cache.set(chunk.key, baked);
+    if (cache.size > 96) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
+    }
+    return baked;
+  }
+
+  private drawCanopy(tree: WorldProp, shakeX: number, shakeY: number): void {
+    const ctx = this.ctx;
+    const style =
+      tree.kind === 'ancient_banyan'
+        ? 'banyan'
+        : tree.kind === 'willow'
+        ? 'willow'
+        : tree.kind === 'pine'
+        ? 'pine'
+        : tree.kind === 'bamboo'
+        ? 'bamboo'
+        : tree.kind === 'maple'
+        ? 'maple'
+        : 'oak';
+    const canopy = this.atlas.canopies.get(`${style}_${tree.variant}`);
+    if (!canopy) return;
+
+    const yLift = tree.isHiddenCover && tree.solidRadius === 0 ? 0.25 : 1.35;
+    const [sx, sy] = this.worldToScreen(tree.x, tree.y - yLift, shakeX, shakeY);
+    const swayMult = tree.isHiddenCover ? 1.5 : style === 'pine' ? 2 : style === 'bamboo' ? 5 : 4;
+    const swayX = Math.sin(this.elapsed * 0.85 + tree.swayOffset) * swayMult;
+    const sizeMult = tree.isHiddenCover ? 1.12 : 0.88;
+    const w = canopy.width * ZOOM * tree.scale * sizeMult;
+    const h = canopy.height * ZOOM * tree.scale * sizeMult;
+
+    // Fade canopy gently when the player walks underneath.
+    // Extra-dense hidden pond cover stays fully opaque from afar so secret ponds stay truly concealed!
+    const distToPlayer = Math.hypot(
+      this.playerX - tree.x,
+      this.playerY - (tree.y - (tree.isHiddenCover ? 0.1 : 1.0))
+    );
+    const revealRadius = tree.isHiddenCover ? tree.canopyRadius * 1.05 : tree.canopyRadius * 0.92;
+    const playerUnder = distToPlayer < revealRadius;
+    ctx.globalAlpha = tree.isHiddenCover
+      ? playerUnder
+        ? 0.2
+        : 0.99
+      : playerUnder
+      ? 0.4
+      : 0.94;
+    ctx.drawImage(canopy, Math.floor(sx - w / 2 + swayX), Math.floor(sy - h / 2), Math.floor(w), Math.floor(h));
+    ctx.globalAlpha = 1;
+  }
+
+  private drawAngler(
+    wx: number,
+    wy: number,
+    facing: Facing,
+    moving: boolean,
+    outfit: number,
+    label: string | null,
+    phase: FishingPhase,
+    bobberX: number,
+    bobberY: number,
+    emote: string | null,
+    shakeX: number,
+    shakeY: number,
+    isLocal: boolean
+  ): void {
+    const ctx = this.ctx;
+    const [sx, sy] = this.worldToScreen(wx, wy, shakeX, shakeY);
+    const stepFrame = moving ? (Math.floor(this.elapsed * 7) % 2) + 1 : 0;
+    const sprite = this.atlas.anglers.get(`${outfit}_${facing}_${stepFrame}`);
+    const w = 20 * ZOOM * 0.92;
+    const h = 24 * ZOOM * 0.92;
+
+    // Cultivation aura ring under local player
+    if (isLocal && this.rpg.cultivation.pathId) {
+      const p = getCultivationPath(this.rpg.cultivation.pathId);
+      if (p) {
+        const pulse = 1 + Math.sin(this.elapsed * 3.2) * 0.08;
+        ctx.strokeStyle = p.auraColor;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(sx, sy + 6, 20 * pulse, 9 * pulse, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // Pixel boat beneath player when sailing on the ocean!
+    if (isLocal && this.rpg.onBoat && this.rpg.boatLevel > 0) {
+      const boat = this.atlas.boats.get(this.rpg.boatLevel);
+      if (boat) {
+        const bob = Math.sin(this.elapsed * 2.8) * 2.5;
+        const bw = boat.width * ZOOM * 0.92;
+        const bh = boat.height * ZOOM * 0.92;
+        ctx.drawImage(boat, Math.floor(sx - bw / 2), Math.floor(sy - bh + 22 + bob), Math.floor(bw), Math.floor(bh));
+      }
+    }
+
+    if (sprite) {
+      ctx.drawImage(sprite, Math.floor(sx - w / 2), Math.floor(sy - h + (isLocal && this.rpg.onBoat ? 2 : 14)), Math.floor(w), Math.floor(h));
+    }
+
+    // Fishing rod & taut line
+    if (phase !== 'idle') {
+      const rodColor = isLocal && this.rodLevel === 4 ? '#c79a4b' : isLocal && this.rodLevel === 3 ? '#3b4f58' : '#6e4d2e';
+      const dir =
+        facing === 'left'
+          ? [-1, -0.35]
+          : facing === 'right'
+          ? [1, -0.35]
+          : facing === 'up'
+          ? [0.45, -1]
+          : [0.5, 0.4];
+      const rodPull = phase === 'reeling' && this.fishThrashing ? -4 : phase === 'charging' ? -this.castCharge * 10 : 0;
+      const tipX = sx + dir[0] * 38;
+      const tipY = sy - 16 + dir[1] * 30 + rodPull;
+
+      ctx.strokeStyle = rodColor;
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(sx + dir[0] * 6, sy - 10);
+      ctx.lineTo(tipX, tipY);
+      ctx.stroke();
+
+      if (phase === 'casting' || phase === 'waiting' || phase === 'bite' || phase === 'reeling') {
+        const [bx, by] = this.worldToScreen(bobberX, bobberY, shakeX, shakeY);
+        const bobDip =
+          phase === 'bite'
+            ? Math.sin(this.elapsed * 26) * 6 + 4
+            : phase === 'reeling'
+            ? Math.sin(this.elapsed * 18) * 3
+            : Math.sin(this.elapsed * 3) * 2;
+        const castArc = phase === 'casting' ? Math.sin(this.castAnimT * Math.PI) * 64 : 0;
+
+        ctx.strokeStyle = phase === 'reeling' && this.reelTension > 0.72 ? '#ff8a73' : 'rgba(244, 248, 244, 0.85)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(tipX, tipY);
+        const midX = (tipX + bx) / 2;
+        const midY = (tipY + by) / 2 + (phase === 'reeling' ? 0 : 12) - castArc * 0.6;
+        ctx.quadraticCurveTo(midX, midY, bx, by + bobDip - castArc);
+        ctx.stroke();
+
+        // Bobber cork float
+        const byFinal = by + bobDip - castArc;
+        ctx.fillStyle = '#1f241d';
+        ctx.fillRect(Math.floor(bx - 5), Math.floor(byFinal - 5), 10, 10);
+        ctx.fillStyle = '#d9534f';
+        ctx.fillRect(Math.floor(bx - 4), Math.floor(byFinal - 4), 8, 4);
+        ctx.fillStyle = '#f8f5ec';
+        ctx.fillRect(Math.floor(bx - 4), Math.floor(byFinal), 8, 4);
+      }
+    }
+
+    if (label) {
+      ctx.font = '600 12px "Be Vietnam Pro", sans-serif';
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = 'rgba(24, 34, 27, 0.78)';
+      ctx.fillRect(Math.floor(sx - tw / 2 - 6), Math.floor(sy - h - 10), Math.floor(tw + 12), 18);
+      ctx.fillStyle = '#f4eee1';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, sx, sy - h - 1);
+    }
+
+    if (emote) {
+      ctx.font = '600 12px "Be Vietnam Pro", sans-serif';
+      const tw = ctx.measureText(emote).width;
+      ctx.fillStyle = '#f4eee1';
+      ctx.strokeStyle = '#3c2f23';
+      ctx.lineWidth = 2;
+      const ex = sx - tw / 2 - 8;
+      const ey = sy - h - 34;
+      ctx.fillRect(Math.floor(ex), Math.floor(ey), Math.floor(tw + 16), 22);
+      ctx.strokeRect(Math.floor(ex), Math.floor(ey), Math.floor(tw + 16), 22);
+      ctx.fillStyle = '#21261e';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(emote, sx, ey + 11);
+    }
+  }
+
+  private drawFishingWorldCues(shakeX: number, shakeY: number): void {
+    const ctx = this.ctx;
+
+    if (this.fishingPhase === 'charging') {
+      const [sx, sy] = this.worldToScreen(this.playerX, this.playerY, shakeX, shakeY);
+      const barW = 54;
+      const barH = 8;
+      ctx.fillStyle = '#21261e';
+      ctx.fillRect(sx - barW / 2 - 2, sy - 68, barW + 4, barH + 4);
+      ctx.fillStyle = '#3d4a3f';
+      ctx.fillRect(sx - barW / 2, sy - 66, barW, barH);
+      ctx.fillStyle = this.castCharge > 0.78 ? '#f0b84b' : '#79c484';
+      ctx.fillRect(sx - barW / 2, sy - 66, barW * this.castCharge, barH);
+      return;
+    }
+
+    if (this.fishingPhase === 'bite') {
+      const [bx, by] = this.worldToScreen(this.bobberX, this.bobberY, shakeX, shakeY);
+      const hop = Math.abs(Math.sin(this.elapsed * 18)) * 8;
+      ctx.fillStyle = '#241b14';
+      ctx.fillRect(bx - 12, by - 48 - hop, 24, 24);
+      ctx.fillStyle = '#f2c15b';
+      ctx.fillRect(bx - 10, by - 46 - hop, 20, 20);
+      ctx.fillStyle = '#241b14';
+      ctx.font = '800 16px "Bricolage Grotesque", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('!', bx, by - 35 - hop);
+    }
+  }
+
+  private drawAtmosphere(): void {
+    const ctx = this.ctx;
+    if (this.worldLayer === 'cave') {
+      // Cozy subterranean cavern vignette + warm soft lantern halo around the player
+      const [px, py] = this.worldToScreen(this.playerX, this.playerY, 0, 0);
+      ctx.globalAlpha = 0.55;
+      ctx.drawImage(this.lanternGlowCanvas, Math.floor(px - 110), Math.floor(py - 110), 220, 220);
+      ctx.globalAlpha = 1;
+
+      const rad = ctx.createRadialGradient(px, py, Math.min(this.viewW, this.viewH) * 0.16, px, py, Math.max(this.viewW, this.viewH) * 0.68);
+      rad.addColorStop(0, 'rgba(12, 16, 28, 0)');
+      rad.addColorStop(1, 'rgba(8, 10, 20, 0.58)');
+      ctx.fillStyle = rad;
+      ctx.fillRect(0, 0, this.viewW, this.viewH);
+      return;
+    }
+
+    // Soft sunbeams in morning/afternoon
+    if (this.timeOfDay > 0.14 && this.timeOfDay < 0.68) {
+      const grad = ctx.createLinearGradient(0, 0, this.viewW * 0.55, this.viewH * 0.75);
+      grad.addColorStop(0, 'rgba(255, 242, 198, 0.14)');
+      grad.addColorStop(1, 'rgba(255, 242, 198, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, this.viewW, this.viewH);
+    }
+
+    // Gentle dusk/dawn warm amber or cool twilight overlay
+    if (this.timeOfDay >= 0.58 && this.timeOfDay < 0.76) {
+      const a = Math.sin(((this.timeOfDay - 0.58) / 0.18) * Math.PI) * 0.18;
+      ctx.fillStyle = `rgba(196, 112, 54, ${a.toFixed(3)})`;
+      ctx.fillRect(0, 0, this.viewW, this.viewH);
+    } else if (this.timeOfDay >= 0.76 || this.timeOfDay < 0.12) {
+      ctx.fillStyle = 'rgba(18, 32, 46, 0.28)';
+      ctx.fillRect(0, 0, this.viewW, this.viewH);
+    }
+  }
+}

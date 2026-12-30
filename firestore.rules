@@ -1,0 +1,357 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlotId(slotId) {
+      return slotId is string && (slotId == 'slot-1' || slotId == 'slot-2' || slotId == 'slot-3');
+    }
+
+    function isValidRoomId(roomId) {
+      return roomId is string && roomId.size() >= 4 && roomId.size() <= 8 && roomId.matches('^[A-Z0-9]+$');
+    }
+
+    function isValidSeed(seed) {
+      return seed is string && seed.size() >= 1 && seed.size() <= 24 && seed.matches('^[A-Za-z0-9\\-_]+$');
+    }
+
+    function isValidFacing(facing) {
+      return facing is string && (facing == 'up' || facing == 'down' || facing == 'left' || facing == 'right');
+    }
+
+    function isValidCoord(v) {
+      return (v is int || v is float) && v >= -1000000 && v <= 1000000;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidSaveSlot(data, userId, slotId) {
+      return data.keys().hasAll([
+          'slotId',
+          'ownerId',
+          'worldSeed',
+          'worldName',
+          'playerX',
+          'playerY',
+          'facing',
+          'coins',
+          'rodLevel',
+          'totalCaught',
+          'timeOfDay',
+          'caughtCounts',
+          'bestWeights',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'slotId',
+          'ownerId',
+          'worldSeed',
+          'worldName',
+          'playerX',
+          'playerY',
+          'facing',
+          'coins',
+          'rodLevel',
+          'totalCaught',
+          'timeOfDay',
+          'caughtCounts',
+          'bestWeights',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.slotId == slotId
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidSeed(data.worldSeed)
+        && data.worldName is string && data.worldName.size() >= 1 && data.worldName.size() <= 40
+        && isValidCoord(data.playerX)
+        && isValidCoord(data.playerY)
+        && isValidFacing(data.facing)
+        && (data.coins is int || data.coins is float) && data.coins >= 0 && data.coins <= 1000000000000000
+        && data.rodLevel is int && data.rodLevel >= 1 && data.rodLevel <= 8
+        && data.totalCaught is int && data.totalCaught >= 0 && data.totalCaught <= 1000000
+        && (data.timeOfDay is int || data.timeOfDay is float) && data.timeOfDay >= 0 && data.timeOfDay <= 1
+        && data.caughtCounts is map && data.caughtCounts.size() <= 150
+        && data.bestWeights is map && data.bestWeights.size() <= 150
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPackedSaveSlot(data, userId, slotId) {
+      return data.keys().hasAll([
+          'slotId',
+          'ownerId',
+          'blob',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'slotId',
+          'ownerId',
+          'blob',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.slotId == slotId
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.blob is string && data.blob.size() >= 1 && data.blob.size() <= 4000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoom(data, roomId) {
+      return data.keys().hasAll([
+          'roomId',
+          'hostUid',
+          'hostName',
+          'worldSeed',
+          'guestUid',
+          'guestName',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomId',
+          'hostUid',
+          'hostName',
+          'worldSeed',
+          'guestUid',
+          'guestName',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.roomId == roomId
+        && isValidId(data.hostUid)
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 36
+        && isValidSeed(data.worldSeed)
+        && data.guestUid is string && data.guestUid.size() <= 128
+        && data.guestName is string && data.guestName.size() <= 36
+        && data.status is string && (data.status == 'waiting' || data.status == 'connected' || data.status == 'closed')
+        && (data.status != 'connected' || (data.guestUid.size() >= 1 && data.guestName.size() >= 1))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSignal(data, roomId) {
+      return data.keys().hasAll([
+          'roomId',
+          'senderUid',
+          'targetUid',
+          'kind',
+          'payload',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'roomId',
+          'senderUid',
+          'targetUid',
+          'kind',
+          'payload',
+          'createdAt'
+        ])
+        && data.roomId == roomId
+        && isValidId(data.senderUid)
+        && isValidId(data.targetUid)
+        && data.senderUid != data.targetUid
+        && data.kind is string && (data.kind == 'offer' || data.kind == 'answer' || data.kind == 'ice')
+        && data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 12000
+        && data.createdAt is timestamp;
+    }
+
+    function roomExists(roomId) {
+      return exists(/databases/$(database)/documents/rooms/$(roomId));
+    }
+
+    function getRoomData(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)).data;
+    }
+
+    function isRoomMember(roomId) {
+      return isSignedIn()
+        && roomExists(roomId)
+        && (getRoomData(roomId).hostUid == request.auth.uid || getRoomData(roomId).guestUid == request.auth.uid);
+    }
+
+    // --- Collection: /users/{userId}/saves/{slotId} (3 save slots per user) ---
+    match /users/{userId}/saves/{slotId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && isValidSlotId(slotId)
+        && request.auth.uid == userId;
+
+      allow list: if isSignedIn()
+        && request.auth.uid == userId
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidSlotId(slotId)
+        && request.auth.uid == userId
+        && (isValidPackedSaveSlot(incoming(), userId, slotId) || isValidSaveSlot(incoming(), userId, slotId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidSlotId(slotId)
+        && request.auth.uid == userId
+        && incoming().ownerId == existing().ownerId
+        && incoming().slotId == existing().slotId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isValidPackedSaveSlot(incoming(), userId, slotId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['blob', 'updatedAt'])
+          )
+          || (
+            isValidSaveSlot(incoming(), userId, slotId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'worldSeed',
+              'worldName',
+              'playerX',
+              'playerY',
+              'facing',
+              'coins',
+              'rodLevel',
+              'totalCaught',
+              'timeOfDay',
+              'caughtCounts',
+              'bestWeights',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && isValidId(userId)
+        && isValidSlotId(slotId)
+        && request.auth.uid == userId
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Collection: /rooms/{roomId} (P2P WebRTC signaling room) ---
+    match /rooms/{roomId} {
+      allow get: if isSignedIn()
+        && isValidRoomId(roomId);
+
+      allow list: if isSignedIn()
+        && (resource.data.hostUid == request.auth.uid || resource.data.guestUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidRoomId(roomId)
+        && isValidRoom(incoming(), roomId)
+        && incoming().hostUid == request.auth.uid
+        && incoming().guestUid == ''
+        && incoming().guestName == ''
+        && incoming().status == 'waiting'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidRoomId(roomId)
+        && isValidRoom(incoming(), roomId)
+        && existing().status != 'closed'
+        && incoming().roomId == existing().roomId
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Guest joins a waiting room
+          (
+            existing().status == 'waiting'
+            && existing().guestUid == ''
+            && existing().hostUid != request.auth.uid
+            && incoming().guestUid == request.auth.uid
+            && incoming().status == 'connected'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['guestUid', 'guestName', 'status', 'updatedAt'])
+          )
+          // Action: Guest leaves connected room
+          || (
+            existing().guestUid == request.auth.uid
+            && incoming().guestUid == ''
+            && incoming().guestName == ''
+            && incoming().status == 'waiting'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['guestUid', 'guestName', 'status', 'updatedAt'])
+          )
+          // Action: Host closes room (terminal state)
+          || (
+            existing().hostUid == request.auth.uid
+            && incoming().status == 'closed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          // Action: Host updates world seed while waiting
+          || (
+            existing().hostUid == request.auth.uid
+            && existing().status == 'waiting'
+            && incoming().status == 'waiting'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['worldSeed', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && isValidRoomId(roomId)
+        && existing().hostUid == request.auth.uid;
+
+      // --- Subcollection: /rooms/{roomId}/signals/{signalId} ---
+      match /signals/{signalId} {
+        allow get: if isSignedIn()
+          && isValidRoomId(roomId)
+          && isValidId(signalId)
+          && isRoomMember(roomId)
+          && (existing().senderUid == request.auth.uid || existing().targetUid == request.auth.uid);
+
+        allow list: if isSignedIn()
+          && isValidRoomId(roomId)
+          && (resource.data.senderUid == request.auth.uid || resource.data.targetUid == request.auth.uid)
+          && isRoomMember(roomId);
+
+        allow create: if isSignedIn()
+          && isValidRoomId(roomId)
+          && isValidId(signalId)
+          && isValidSignal(incoming(), roomId)
+          && incoming().senderUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && roomExists(roomId)
+          && getRoomData(roomId).status != 'closed'
+          && (
+            (getRoomData(roomId).hostUid == request.auth.uid && getRoomData(roomId).guestUid == incoming().targetUid)
+            || (getRoomData(roomId).guestUid == request.auth.uid && getRoomData(roomId).hostUid == incoming().targetUid)
+          );
+
+        allow delete: if isSignedIn()
+          && isValidRoomId(roomId)
+          && isValidId(signalId)
+          && isRoomMember(roomId);
+      }
+    }
+  }
+}

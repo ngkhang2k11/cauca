@@ -1,0 +1,6 @@
+{
+  "name": "Suối Lặng",
+  "description": "Game câu cá pixel 2D góc nhìn từ trên xuống với thế giới mở vô hạn theo seed, hồ ẩn dưới tán đại thụ, suối chảy tự nhiên, lưu 3 ô tiến trình bằng Firebase và chơi cùng bạn bè qua P2P.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

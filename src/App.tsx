@@ -170,10 +170,17 @@ function FishingGameApp() {
 
   // Initialize P2P manager once
   useEffect(() => {
+    let prevMode: P2PStatusInfo['mode'] = 'offline';
     const mgr = new P2PSessionManager({
       onStatus: (status) => {
+        const justConnected = prevMode !== 'connected' && status.mode === 'connected';
+        prevMode = status.mode;
         setP2pStatus(status);
         engineRef.current?.setP2PRole(status.mode === 'connected' ? status.role : null);
+        if (justConnected && status.role === 'host') {
+          engineRef.current?.startGame();
+          setActiveModal((prev) => (prev === 'p2p' ? 'none' : prev));
+        }
       },
       onPeerPacket: (peerId, packet) => {
         engineRef.current?.applyRemotePacket(peerId, packet);

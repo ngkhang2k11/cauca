@@ -2243,6 +2243,8 @@ export class FishingWorldEngine {
       bobberX: Number(this.bobberX.toFixed(2)),
       bobberY: Number(this.bobberY.toFixed(2)),
       worldLayer: this.worldLayer,
+      onBoat: this.rpg.onBoat,
+      boatLevel: this.rpg.boatLevel,
       rodLevel: this.rodLevel,
       power: computePlayerPower(this.rodLevel, this.rpg),
       reeling: this.actionHeld,
@@ -2401,6 +2403,8 @@ export class FishingWorldEngine {
       existing.bobberX = packet.bobberX;
       existing.bobberY = packet.bobberY;
       existing.worldLayer = packet.worldLayer ?? existing.worldLayer ?? 'surface';
+      if (packet.onBoat !== undefined) existing.onBoat = packet.onBoat;
+      if (packet.boatLevel !== undefined) existing.boatLevel = packet.boatLevel;
       existing.rodLevel = packet.rodLevel ?? existing.rodLevel;
       existing.power = packet.power ?? existing.power;
       existing.reeling = packet.reeling ?? existing.reeling;
@@ -2437,6 +2441,8 @@ export class FishingWorldEngine {
         bobberX: packet.bobberX,
         bobberY: packet.bobberY,
         worldLayer: packet.worldLayer ?? 'surface',
+        onBoat: packet.onBoat,
+        boatLevel: packet.boatLevel,
         rodLevel: packet.rodLevel,
         power: packet.power,
         reeling: packet.reeling,
@@ -2599,6 +2605,8 @@ export class FishingWorldEngine {
       bobberX: peer.bobberX,
       bobberY: peer.bobberY,
       worldLayer: peer.worldLayer,
+      onBoat: peer.onBoat,
+      boatLevel: peer.boatLevel,
       rodLevel: peer.rodLevel,
       power: peer.power,
       reeling: peer.reeling,
@@ -3754,7 +3762,7 @@ export class FishingWorldEngine {
       const dirY = dyB / curDist;
       const perpX = -dirY;
       const perpY = dirX;
-      const powerFactor = Math.min(2.2, Math.max(0.55, fishPower / Math.max(1, playerPower)));
+      const powerFactor = Math.min(2.2, Math.max(0.1, fishPower / Math.max(1, playerPower)));
       const fishPullStrength = this.fishStunTimer > 0 ? 0.15 : this.activeFish.pullStrength;
       const maxLineDist = computeCastDistance(1, this.rodLevel) + 2.4;
       const minWaterDist = 1.15;
@@ -3900,6 +3908,8 @@ export class FishingWorldEngine {
         bobberX: Number(this.bobberX.toFixed(2)),
         bobberY: Number(this.bobberY.toFixed(2)),
         worldLayer: this.worldLayer,
+        onBoat: this.rpg.onBoat,
+        boatLevel: this.rpg.boatLevel,
         rodLevel: this.rodLevel,
         power: computePlayerPower(this.rodLevel, this.rpg),
         reeling: this.actionHeld,
@@ -4507,7 +4517,9 @@ export class FishingWorldEngine {
           this.playerEmote,
           shakeX,
           shakeY,
-          true
+          true,
+          this.rpg.onBoat,
+          this.rpg.boatLevel
         ),
     });
 
@@ -4516,6 +4528,8 @@ export class FishingWorldEngine {
       if ((peer.worldLayer ?? 'surface') !== this.worldLayer) continue;
       const drawBobX = this.activeClashState?.opponentId === peer.id ? this.activeClashState.knotX : peer.renderBobberX;
       const drawBobY = this.activeClashState?.opponentId === peer.id ? this.activeClashState.knotY : peer.renderBobberY;
+      const peerOnBoat = peer.onBoat ?? this.worldLayer === 'ocean';
+      const peerBoatLevel = peer.boatLevel && peer.boatLevel > 0 ? peer.boatLevel : peerOnBoat ? 1 : 0;
       drawItems.push({
         y: peer.renderY,
         draw: () =>
@@ -4532,7 +4546,9 @@ export class FishingWorldEngine {
             peer.emoteAt && Date.now() - peer.emoteAt < 2500 ? peer.emote ?? null : null,
             shakeX,
             shakeY,
-            false
+            false,
+            peerOnBoat,
+            peerBoatLevel
           ),
       });
     }
@@ -5223,7 +5239,9 @@ export class FishingWorldEngine {
     emote: string | null,
     shakeX: number,
     shakeY: number,
-    isLocal: boolean
+    isLocal: boolean,
+    onBoat = false,
+    boatLevel = 0
   ): void {
     const ctx = this.ctx;
     const [sx, sy] = this.worldToScreen(wx, wy, shakeX, shakeY);
@@ -5245,9 +5263,10 @@ export class FishingWorldEngine {
       }
     }
 
-    // Pixel boat beneath player when sailing on the ocean!
-    if (isLocal && this.rpg.onBoat && this.rpg.boatLevel > 0) {
-      const boat = this.atlas.boats.get(this.rpg.boatLevel);
+    // Pixel boat beneath player (local or remote P2P peer) when sailing on the ocean!
+    const drawOnBoat = onBoat && boatLevel > 0;
+    if (drawOnBoat) {
+      const boat = this.atlas.boats.get(boatLevel) ?? this.atlas.boats.get(1);
       if (boat) {
         const bob = Math.sin(this.elapsed * 2.8) * 2.5;
         const bw = boat.width * ZOOM * 0.92;
@@ -5257,7 +5276,7 @@ export class FishingWorldEngine {
     }
 
     if (sprite) {
-      ctx.drawImage(sprite, Math.floor(sx - w / 2), Math.floor(sy - h + (isLocal && this.rpg.onBoat ? 2 : 14)), Math.floor(w), Math.floor(h));
+      ctx.drawImage(sprite, Math.floor(sx - w / 2), Math.floor(sy - h + (drawOnBoat ? 2 : 14)), Math.floor(w), Math.floor(h));
     }
 
     // Fishing rod & taut line

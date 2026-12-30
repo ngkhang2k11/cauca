@@ -684,6 +684,8 @@ export interface RemotePeerState {
   bobberX: number;
   bobberY: number;
   worldLayer?: WorldLayer;
+  onBoat?: boolean;
+  boatLevel?: number;
   rodLevel?: number;
   power?: number;
   reeling?: boolean;

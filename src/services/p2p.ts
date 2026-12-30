@@ -50,6 +50,8 @@ export interface PeerSyncPacket {
   bobberX: number;
   bobberY: number;
   worldLayer?: WorldLayer;
+  onBoat?: boolean;
+  boatLevel?: number;
   rodLevel?: number;
   power?: number;
   reeling?: boolean;
@@ -659,6 +661,8 @@ export function packetToRemotePeer(id: string, p: PeerSyncPacket): RemotePeerSta
     bobberX: p.bobberX,
     bobberY: p.bobberY,
     worldLayer: p.worldLayer,
+    onBoat: p.onBoat,
+    boatLevel: p.boatLevel,
     rodLevel: p.rodLevel,
     power: p.power,
     reeling: p.reeling,

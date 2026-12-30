@@ -300,23 +300,46 @@ export function stepReelSimulation(params: {
 
   const required = Math.max(1, params.requiredAnglers ?? species.minAnglersRequired ?? 1);
   const helpers = Math.max(1, params.activeAnglers ?? 1);
-  // Missing teammates on a Vạn Cân raid boss makes pulling brutally hard; helpers turn the tide!
-  const missingRatio = required > helpers ? required / helpers : 1;
-  const teamBoost = helpers >= required ? 1 + Math.min(0.65, (helpers - required + 1) * 0.18) : Math.max(0.32, helpers / required);
+  const rawRatio = params.powerRatio !== undefined ? Math.max(0.0001, Math.min(8.0, params.powerRatio)) : 1;
+
+  // When a cultivator vastly overwhelms a fish (e.g. 29T vs 1M), solo power easily overcomes Vạn Cân boss requirements.
+  const soloOverwhelm =
+    rawRatio <= 0.02
+      ? 0
+      : rawRatio < 0.25
+      ? (rawRatio - 0.02) / 0.23
+      : 1;
+  const rawMissingRatio = required > helpers ? required / helpers : 1;
+  const missingRatio = 1 + (rawMissingRatio - 1) * soloOverwhelm;
+  const teamBoost =
+    helpers >= required
+      ? 1 + Math.min(0.65, (helpers - required + 1) * 0.18)
+      : Math.max(0.32, helpers / required) + (1 - Math.max(0.32, helpers / required)) * (1 - soloOverwhelm);
 
   const basePull = species.pullStrength / rod.tensionControl;
-  const ratio = params.powerRatio !== undefined ? Math.max(0.25, Math.min(8.0, params.powerRatio)) : 1;
-  // When fish is vastly stronger than player, pull skyrockets dramatically!
-  const pull = basePull * (ratio > 1 ? 1 + Math.log10(ratio + 0.01) * 1.45 : 0.65 + ratio * 0.35) * Math.pow(missingRatio, 0.85);
+  // Scale pull realistically:
+  // - fish stronger than player (>1): dramatic uphill battle
+  // - player moderately stronger (0.05..1): clear satisfying advantage
+  // - player overwhelmingly stronger (<=0.05): effortless reel-in!
+  const dominanceMult =
+    rawRatio > 1
+      ? 1 + Math.log10(rawRatio + 0.01) * 1.45
+      : rawRatio >= 0.05
+      ? 0.22 + rawRatio * 0.78
+      : Math.max(0.06, 0.22 * Math.pow(rawRatio / 0.05, 0.35));
+
+  const pull = basePull * dominanceMult * Math.pow(missingRatio, 0.85);
   const relief = Math.max(0.45, 1 - (params.tensionRelief ?? 0) - Math.min(0.28, (helpers - 1) * 0.07));
+  const thrashTensionBase = rawRatio < 1 ? 0.72 * Math.max(0.1, Math.pow(rawRatio, 0.45)) : 0.72;
+  const dominateReelSpeed = rawRatio < 0.1 ? 1.85 : rawRatio < 0.5 ? 1.35 : 1.0;
 
   if (reelingInput) {
     if (thrashing) {
-      tension += (0.72 + pull * 0.42) * relief * dt;
-      progress += ((0.08 * teamBoost) / Math.max(0.8, Math.pow(ratio, 0.35))) * dt;
+      tension += (thrashTensionBase + pull * 0.42) * relief * dt;
+      progress += ((0.08 * teamBoost * dominateReelSpeed) / Math.max(0.32, Math.pow(rawRatio, 0.25))) * dt;
     } else {
-      tension += (0.14 + pull * 0.14) * relief * dt;
-      progress += ((0.36 * teamBoost) / Math.sqrt(Math.max(0.5, pull))) * dt;
+      tension += (0.14 * (rawRatio < 0.1 ? 0.3 : 1) + pull * 0.14) * relief * dt;
+      progress += ((0.36 * teamBoost * dominateReelSpeed) / Math.sqrt(Math.max(0.28, pull))) * dt;
     }
   } else {
     tension -= (thrashing ? 0.28 : 0.62) * dt;
